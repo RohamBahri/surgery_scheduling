@@ -49,7 +49,17 @@ def _booking_summary(frame, label):
             'booked_le_30': int((x <= 30).sum()), 'booked_gt_480': int((x > 480).sum())}
 
 
-def build_cohort(raw):
+def split_weeks(train_fraction=.75):
+    weeks = pd.date_range("2011-07-01", "2013-06-30", freq="W-MON")
+    n = round(train_fraction * len(weeks))
+    if not 0 < n < len(weeks):
+        raise ValueError("Invalid training fraction")
+    return weeks[:n], weeks[n:]
+
+
+def build_cohort(raw, train_fraction=.75):
+    train_weeks, test_weeks = split_weeks(train_fraction)
+    cutoff = test_weeks[0]
     missing = set(COLUMNS) - set(raw.columns)
     if missing:
         raise ValueError(f'Missing workbook columns: {sorted(missing)}')
@@ -92,7 +102,7 @@ def build_cohort(raw):
     mornings = d[d.group.isin(['TGH', 'TWH-main']) & d.rin.dt.hour.ge(7) & d.rin.dt.hour.lt(12)]
     activity = mornings.groupby('date').room.nunique().reindex(
         pd.bdate_range('2011-07-01', '2013-06-30'), fill_value=0)
-    median = float(activity.loc[:'2012-12-31'].median())
+    median = float(activity.loc[activity.index < cutoff].median())
     closures = activity[activity < 0.25 * median].index
     valid = (d.rin.le(d.start) & d.start.lt(d.stop) & d.stop.le(d.rout)
              & d.actual.gt(0) & d.actual.lt(1440))
@@ -121,7 +131,7 @@ def build_cohort(raw):
            'complete_group_surgeon_days')
     if d.empty or d[['surgeon', 'service']].eq('').any().any():
         raise ValueError('Cohort is empty or retained cases lack surgeon/service identifiers')
-    d['split'] = np.where(d.date < pd.Timestamp('2013-01-01'), 'train', 'test')
+    d['split'] = np.where(d.date < cutoff, 'train', 'test')
     d = d.sort_values(['group', 'date', 'surgeon', 'case_id']).reset_index(drop=True)
 
     quality = eligible.groupby(['group', 'date']).agg(
@@ -307,5 +317,3 @@ class Encoder:
                 'score_construction': 'training: all training dates except own date; test: all training data',
                 'spread': 'average pairwise absolute error difference; singleton category spread score is zero',
                 'spread_reliability': 'reuses the matching mean-effect shrinkage constant'}
-
-

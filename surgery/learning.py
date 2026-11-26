@@ -1,8 +1,5 @@
-"""Response-aware CASE benchmark and decision-aware with library MM/pDCA.
+"""Exact DC objectives for response-aware and decision-aware learning."""
 
-VF learns all case and booking-plan coefficients with the exact scheduling
-cost, retaining the response model and verified objective descent.
-"""
 from __future__ import annotations
 import json
 import time
@@ -12,149 +9,69 @@ from . import weekly_planner as _planner
 import numpy as np
 from scipy import sparse
 
-C_OVER = 1.75
-C_UNDER = 1.0
-KAPPA = C_OVER + C_UNDER
+from .costs import C_OVER, C_UNDER, KAPPA
 CAPACITY = 480.
 TURNOVER = _planner.TURNOVER  # Set consistently by policy_runner startup.
 
 
-def response(u, alpha=.8, h=30.):
-    """Non-monotone response, not the linear inverse-response approximation."""
-    u=np.asarray(u,float)
-    q=1.-alpha
-    return np.sign(u)*np.minimum(alpha*np.abs(u),
-                np.maximum(h-q*np.abs(u),0.))
+def response(display, alpha=.8, h=30., rho=1.):
+    """Three-regime signed response to a frozen displayed correction."""
+    display = np.asarray(display, float)
+    if not np.isfinite(display).all() or not 0 <= alpha <= 1 or h <= 0 or rho < alpha:
+        raise ValueError("Invalid response or displayed correction")
+    size = np.abs(display)
+    return np.sign(display) * np.minimum(alpha * size,
+                                        np.maximum(rho * h - (rho - alpha) * size, 0.))
 
 
-def response_saturating(u, alpha=.8, h=30.):
-    """Monotone B link: unrestricted raw score, saturated correction.
+def accuracy_display(booked, raw):
+    """Behavior-blind recommendation with only a positivity bound."""
+    return np.maximum(1. - np.asarray(booked, float), raw)
 
-    A raw score outside [-h,h] saturates; it NEVER constrains the shared
-    coefficients and NEVER attenuates the implemented correction.
-    """
-    return np.clip(alpha*np.asarray(u,float),-alpha*h,alpha*h)
+
+def perfect_display(booked, actual, alpha, h):
+    return ResponseDC(booked, alpha, h).display((actual - booked) / alpha)
 
 
 class ResponseDC:
-    """Exact DC compiler for max{F(clip(u,-cap,cap)), floor-booked}.
-
-    The floor belongs to the IMPLEMENTED duration, not the displayed advice.
-    Thus very negative advice can attenuate/reject instead of being clipped
-    into the acceptance branch for short booked cases.
-
-    The composite is piecewise linear in the raw displayed-advice score.
-    Split each slope jump into positive and negative hinge coefficients:
-    f(u)=P(u)-N(u), with convex P,N. No binary response variables.
-    """
-
-    def __init__(self, booked, alpha=.8, h=30., cap=180., floor=1.,
-                 link="nonmonotone"):
-        if link not in ("nonmonotone","saturating"):
-            raise ValueError("Response link must be nonmonotone or saturating")
-        self.link=link
-        self.booked=np.asarray(booked,float)
-        if self.booked.ndim != 1 or np.any(self.booked <= 0):
-            raise ValueError("Booked durations must be positive")
-        self.alpha,self.h,self.cap,self.floor=map(float,(alpha,h,cap,floor))
-        if not (0<alpha<1 and h>0 and cap>0 and floor>0):
+    """DC representation of a positive, credibility-capped display."""
+    def __init__(self, booked, alpha=.8, h=30.):
+        self.booked = np.asarray(booked, float)
+        if (self.booked.ndim != 1 or not np.isfinite(self.booked).all()
+                or np.any(self.booked < 1) or not 0 < alpha <= 1 or h <= 0):
             raise ValueError("Invalid nominal response")
-        self.lo=np.full_like(self.booked,-cap)
-        self.hi=np.full_like(self.booked,cap)
-        self.offset=np.empty_like(self.booked)
-        all_knots=[];all_jumps=[]
-        q=1-alpha
-        link_response=(response_saturating if link=="saturating" else response)
-        for i,b in enumerate(self.booked):
-            cutoff=floor-float(b)
-            def actual(x):
-                return max(float(link_response(np.clip(x,-cap,cap),alpha,h)),cutoff)
-            base=([-cap,cap,-h,h] if link=="saturating"
-                  else [-cap,cap,-h,h,-h/q,h/q])
-            base=sorted(set(float(t) for t in base if -cap <= t <= cap))
-            roots=list(base)
-            for x0,x1 in zip(base[:-1],base[1:]):
-                y0=float(link_response(x0,alpha,h));y1=float(link_response(x1,alpha,h))
-                if abs(y1-y0)<1.e-12:
-                    continue
-                frac=(cutoff-y0)/(y1-y0)
-                if 1e-12<frac<1-1e-12:
-                    roots.append(x0+frac*(x1-x0))
-            roots=sorted(roots)
-            unique=[]
-            for x in roots:
-                if not unique or x-unique[-1]>1e-9:
-                    unique.append(x)
-            if len(unique)<2:
-                raise ValueError("Invalid raw score domain")
-            slopes=[0.]+[(actual(v)-actual(u))/(v-u)
-                for u,v in zip(unique[:-1],unique[1:])]+[0.]
-            jumps=[slopes[j+1]-slopes[j] for j in range(len(unique))]
-            all_knots.append(unique);all_jumps.append(jumps)
-            self.offset[i]=actual(-cap)
-        width=max(map(len,all_knots))
-        self.knots=np.full((len(self.booked),width),np.inf)
-        self.positive=np.zeros_like(self.knots)
-        self.negative=np.zeros_like(self.knots)
-        for i,(knots,jumps) in enumerate(zip(all_knots,all_jumps)):
-            for j,(k,delta) in enumerate(zip(knots,jumps)):
-                self.knots[i,j]=k
-                self.positive[i,j]=max(delta,0.)
-                self.negative[i,j]=max(-delta,0.)
+        self.alpha, self.h = float(alpha), float(h)
+        self.lo = np.maximum(-h, 1. - self.booked)
+        self.hi = np.full_like(self.booked, h)
+        self.knots = np.column_stack([self.lo, self.hi])
+        self.positive = np.column_stack([np.full_like(self.lo, alpha), np.zeros_like(self.lo)])
+        self.negative = np.column_stack([np.zeros_like(self.lo), np.full_like(self.lo, alpha)])
+        self.offset = alpha * self.lo
 
     def parts(self, raw):
-        raw=np.asarray(raw,float)
-        if raw.shape!=self.booked.shape:
+        raw = np.asarray(raw, float)
+        if raw.shape != self.booked.shape:
             raise ValueError("Advice scores do not match case array")
-        hinge=np.maximum(raw[:,None]-self.knots,0.)
-        P=self.offset+(hinge*self.positive).sum(axis=1)
-        N=(hinge*self.negative).sum(axis=1)
-        active=(raw[:,None]>self.knots).astype(float)
-        active+=.5*(raw[:,None]==self.knots)
-        return P,N,(active*self.positive).sum(axis=1),(
-            active*self.negative).sum(axis=1)
-
-    def correction(self, raw):
-        u=np.clip(np.asarray(raw,float),-self.cap,self.cap)
-        fn=response_saturating if self.link=="saturating" else response
-        return np.maximum(fn(u,self.alpha,self.h),self.floor-self.booked)
+        hinge = np.maximum(raw[:, None] - self.knots, 0.)
+        active = (raw[:, None] > self.knots).astype(float)
+        active += .5 * (raw[:, None] == self.knots)
+        return (self.offset + (hinge * self.positive).sum(axis=1),
+                (hinge * self.negative).sum(axis=1),
+                (active * self.positive).sum(axis=1),
+                (active * self.negative).sum(axis=1))
 
     def display(self, raw):
-        """Smallest signed display inducing nominal implemented correction."""
-        return self.correction(raw)/self.alpha
+        return np.clip(raw, self.lo, self.hi)
+
+    def correction(self, raw):
+        return self.alpha * self.display(raw)
 
     def reviewed(self, raw):
-        return self.booked+self.correction(raw)
-
-    def reviewed_from_display(self, displayed_correction):
-        """Apply this response to fixed, actually displayed advice.
-
-        Do not canonicalize under the true response: that would invalidate
-        experiments on response misspecification.
-        """
-        advice=np.asarray(displayed_correction,float)
-        if advice.shape!=self.booked.shape or not np.isfinite(advice).all():
-            raise ValueError("Displayed advice has incorrect dimensions")
-        fn=response_saturating if self.link=="saturating" else response
-        return np.maximum(
-            self.booked+fn(np.clip(advice,-self.cap,self.cap),self.alpha,self.h),
-            self.floor,
-        )
+        return self.booked + self.correction(raw)
 
     def verify(self, raw):
-        P,N,_,_=self.parts(raw)
-        correction=self.correction(raw)
-        if not np.allclose(P-N,correction,rtol=0,atol=1e-8):
-            raise AssertionError("Response DC decomposition is not exact")
-        displayed=self.display(raw)
-        if np.any(np.abs(displayed)>np.minimum(self.cap,self.h)+1e-8):
-            raise AssertionError("Canonical display exceeds increasing response branch")
-        fn=response_saturating if self.link=="saturating" else response
-        adopted=np.maximum(fn(displayed,self.alpha,self.h),
-                           self.floor-self.booked)
-        if not np.allclose(adopted,correction,rtol=0,atol=1e-8):
-            raise AssertionError("Minimum-magnitude display changes adopted booking")
-
+        P, N, _, _ = self.parts(raw)
+        np.testing.assert_allclose(P - N, self.correction(raw), rtol=0, atol=1e-8)
 
 def room_matrix(items, plans, n_cases):
     """All roster blocks, INCLUDING UNUSED 480-minute blocks."""
@@ -179,156 +96,68 @@ def room_matrix(items, plans, n_cases):
 
 
 class DCObjective:
-    """Full asymmetric cost/envelope exactly as manuscript Section 4.
+    """Exact per-week DC losses: post-review MAE or normalized VF majorizer.
 
-    CASE: asymmetric error of surgeon-reviewed duration.
-    DISPLAY: asymmetric error of canonical displayed recommendation.
-    VF: sum J(fixed_schedules,booked+F(u))
-           + sum theta(actual-(booked+F(u))).
-    Both divide by NUMBER OF TRAINING COMPONENTS, not number of cases.
-    The L1 coefficient penalty is convex; intercept is unpenalized for CASE.
+    VF drops the realized-duration-dependent constant from the normalized
+    cost bound; its core loss is planned overtime plus underestimation.
     """
-
     def __init__(self, booked, X, base, response_map, *,
-                 mode, actual, components, rooms=None, lam=0.,
-                 penalize=None,accuracy_mu=0.):
-        self.booked=np.asarray(booked,float)
-        self.X=np.asarray(X,float)
-        self.base=np.asarray(base,float)
-        self.actual=np.asarray(actual,float)
-        self.map=response_map
-        self.mode=mode
-        if mode not in ("CASE","DISPLAY","VF"):
-            raise ValueError("mode must be CASE, DISPLAY, or VF")
-        self.n,self.p=self.X.shape
-        if self.booked.shape!=(self.n,) or self.base.shape!=(self.n,) or self.actual.shape!=(self.n,):
-            raise ValueError("CASE/VF array shape mismatch")
-        self.components=int(components)
-        self.rooms=rooms
-        if self.components<=0:
-            raise ValueError("Need positive number of components")
-        if mode=="VF" and (rooms is None or rooms.shape[1]!=self.n):
+                 mode, actual, weeks, rooms=None, lam=0.,
+                 penalize=None, accuracy_mu=0.):
+        self.booked = np.asarray(booked, float)
+        self.X = np.asarray(X, float)
+        self.base = np.asarray(base, float)
+        self.actual = np.asarray(actual, float)
+        self.map, self.mode, self.rooms = response_map, mode, rooms
+        self.n, self.p = self.X.shape
+        self.weeks = int(weeks)
+        self.lam, self.accuracy_mu = float(lam), float(accuracy_mu)
+        self.penalize = (np.r_[0., np.ones(self.p - 1)] if penalize is None
+                         else np.asarray(penalize, float))
+        if mode not in ("POST", "VF") or self.weeks < 1 or min(lam, accuracy_mu) < 0:
+            raise ValueError("Invalid training objective")
+        if any(a.shape != (self.n,) for a in (self.booked, self.base, self.actual)):
+            raise ValueError("Case arrays must match design")
+        if mode == "VF" and (rooms is None or rooms.shape[1] != self.n):
             raise ValueError("VF requires fixed physical-room assignments")
-        self.lam=float(lam)
-        self.accuracy_mu=float(accuracy_mu)
-        if not np.isfinite(self.accuracy_mu) or self.accuracy_mu<0:
-            raise ValueError("Accuracy multiplier must be nonnegative")
-        if self.mode=="DISPLAY" and self.accuracy_mu:
-            raise ValueError("An accuracy-only objective cannot penalize itself")
-        self.penalize=np.ones(self.p) if penalize is None else np.asarray(penalize,float)
-        if self.penalize.shape!=(self.p,):
-            raise ValueError("Penalty mask length mismatch")
 
-    def replace_rooms(self,S):
-        return DCObjective(self.booked,self.X,self.base,self.map,mode=self.mode,
-                           actual=self.actual,components=self.components,rooms=S,
-                           lam=self.lam,penalize=self.penalize,
-                           accuracy_mu=self.accuracy_mu)
-
-    def parts(self,w):
-        w=np.asarray(w,float)
-        u=self.base+self.X@w
-        P,N,Pp,Np=self.map.parts(u)
-        e=self.actual-self.booked
-        A=np.maximum(e+N,P)
-        choose_a=np.where(P>e+N,1.,np.where(P<e+N,0.,.5))
-        G=KAPPA*A.sum()-C_UNDER*e.sum()
-        if self.mode in ("CASE","DISPLAY"):
-            a=(self.map.alpha if self.mode=="DISPLAY" else 1.)
-            display_a=np.maximum(e+N/a,P/a)
-            display_choose=np.where(P/a>e+N/a,1.,
-                                np.where(P/a<e+N/a,0.,.5))
-            if self.mode=="DISPLAY":
-                # |actual - displayed|; no overtime/idle asymmetry
-                G=2.*display_a.sum()-e.sum()
-                H=(P.sum()+N.sum())/a
-                dp=2.*display_choose*Pp/a
-                dn=2.*(1.-display_choose)*Np/a
-                hraw=(Pp+Np)/a
-            else:
-                G=KAPPA*display_a.sum()-C_UNDER*e.sum()
-                H=C_OVER*P.sum()+C_UNDER*N.sum()
-                dp=KAPPA*display_choose*Pp
-                dn=KAPPA*(1.-display_choose)*Np
-                hraw=C_OVER*Pp+C_UNDER*Np
+    def parts(self, w):
+        P, N, Pp, Np = self.map.parts(self.base + self.X @ w)
+        e = self.actual - self.booked
+        A = np.maximum(e + N, P)
+        a = np.where(P > e + N, 1., np.where(P < e + N, 0., .5))
+        H = (P + N).sum()
+        hraw = Pp + Np
+        if self.mode == "POST":
+            G = 2. * A.sum() - e.sum()
+            dp, dn = 2. * a * Pp, 2. * (1. - a) * Np
         else:
-            S=self.rooms
-            counts=np.diff(S.indptr)
-            kappa=S@self.booked+TURNOVER*np.maximum(counts-1,0)-CAPACITY
-            pp=S@P
-            nn=S@N
-            O=np.maximum(kappa+pp,nn)
-            I=np.maximum(nn-kappa,pp)
-            G+=C_OVER*O.sum()+C_UNDER*I.sum()
-            H=KAPPA*(P.sum()+N.sum())
-            choose_o=np.where(kappa+pp>nn,1.,np.where(kappa+pp<nn,0.,.5))
-            choose_i=np.where(nn-kappa>pp,1.,np.where(nn-kappa<pp,0.,.5))
-            grad_P=KAPPA*choose_a+C_OVER*np.asarray(S.T@choose_o).ravel()+C_UNDER*np.asarray(S.T@(1-choose_i)).ravel()
-            grad_N=KAPPA*(1-choose_a)+C_OVER*np.asarray(S.T@(1-choose_o)).ravel()+C_UNDER*np.asarray(S.T@choose_i).ravel()
-            dp=grad_P*Pp
-            dn=grad_N*Np
-            hraw=KAPPA*(Pp+Np)
+            S = self.rooms
+            offset = S @ self.booked - CAPACITY
+            sp, sn = S @ P, S @ N
+            O = np.maximum(offset + sp, sn)
+            o = np.where(offset + sp > sn, 1., np.where(offset + sp < sn, 0., .5))
+            G = A.sum() + O.sum()
+            dp = (a + np.asarray(S.T @ o).ravel()) * Pp
+            dn = (1. - a + np.asarray(S.T @ (1. - o)).ravel()) * Np
         if self.accuracy_mu:
-            # Accuracy of the DISPLAYED recommendation b+correction/alpha,
-            # not the implemented, attenuated surgeon booking b+correction.
-            a=self.map.alpha
-            showP,showN=P/a,N/a
-            display_A=np.maximum(e+showN,showP)
-            display_choose=np.where(showP>e+showN,1.,
-                              np.where(showP<e+showN,0.,.5))
-            G+=self.accuracy_mu*(2.*display_A.sum()-e.sum())
-            H+=self.accuracy_mu*(showP.sum()+showN.sum())
-            dp+=self.accuracy_mu*2.*display_choose*Pp/a
-            dn+=self.accuracy_mu*2.*(1.-display_choose)*Np/a
-            hraw+=self.accuracy_mu*(Pp+Np)/a
-        G/=self.components
-        H/=self.components
-        dg=self.X.T@(dp+dn)/self.components
-        dh=self.X.T@hraw/self.components
-        G+=self.lam*np.dot(self.penalize,np.abs(w))
-        dg+=self.lam*self.penalize*np.sign(w)
-        return float(G),float(H),np.asarray(dg),np.asarray(dh)
+            alpha = self.map.alpha
+            showP, showN = P / alpha, N / alpha
+            display_A = np.maximum(e + showN, showP)
+            a = np.where(showP > e + showN, 1., np.where(showP < e + showN, 0., .5))
+            G += self.accuracy_mu * (2. * display_A.sum() - e.sum())
+            H += self.accuracy_mu * (showP + showN).sum()
+            dp += self.accuracy_mu * 2. * a * Pp / alpha
+            dn += self.accuracy_mu * 2. * (1. - a) * Np / alpha
+            hraw += self.accuracy_mu * (Pp + Np) / alpha
+        return (float(G / self.weeks + self.lam * np.dot(self.penalize, np.abs(w))),
+                float(H / self.weeks),
+                self.X.T @ (dp + dn) / self.weeks + self.lam * self.penalize * np.sign(w),
+                self.X.T @ hraw / self.weeks)
 
-    def value(self,w):
-        G,H,_,_=self.parts(w)
-        return float(G-H)
-
-
-def score_loadings(objective, w, items):
-    """Per-component RMS score weights for a one-time adaptive L1 diagnostic."""
-    w=np.asarray(w,float)
-    slopes=np.empty(objective.n)
-    # Remove the L1 subgradient to obtain the objective score per case.
-    u=objective.base+objective.X@w
-    P,N,Pp,Np=objective.map.parts(u)
-    e=objective.actual-objective.booked
-    choose_a=np.where(P>e+N,1.,np.where(P<e+N,0.,.5))
-    S=objective.rooms
-    k=S@objective.booked+TURNOVER*np.maximum(np.diff(S.indptr)-1,0)-CAPACITY
-    pp=S@P
-    nn=S@N
-    choose_o=np.where(k+pp>nn,1.,np.where(k+pp<nn,0.,.5))
-    choose_i=np.where(nn-k>pp,1.,np.where(nn-k<pp,0.,.5))
-    sp=KAPPA*choose_a+C_OVER*np.asarray(S.T@choose_o).ravel()+C_UNDER*np.asarray(S.T@(1-choose_i)).ravel()
-    sn=KAPPA*(1-choose_a)+C_OVER*np.asarray(S.T@(1-choose_o)).ravel()+C_UNDER*np.asarray(S.T@choose_i).ravel()
-    slopes=(sp-KAPPA)*Pp+(sn-KAPPA)*Np
-    scores=[]
-    covered=np.zeros(objective.n,dtype=bool)
-    for _,_,rows in items:
-        if covered[rows].any():
-            raise ValueError("Overlapping training components")
-        covered[rows]=True
-        scores.append(slopes[rows]@objective.X[rows])
-    if not covered.all():
-        raise ValueError("Incomplete training components")
-    rms=np.sqrt(np.mean(np.square(scores),axis=0))
-    penalized=rms[1:]
-    if not np.isfinite(penalized).all() or not np.any(penalized>0):
-        raise ValueError("Invalid clustered score loadings")
-    rms=np.maximum(rms,1e-6*np.mean(penalized))
-    weights=np.r_[0.,rms[1:]/rms[1:].mean()]
-    return weights
-
+    def value(self, w):
+        G, H, _, _ = self.parts(w)
+        return float(G - H)
 
 def planned_cost_fast(week, assignment, durations):
     """Vectorized primary cost for a previously validated assignment.
@@ -346,29 +175,6 @@ def planned_cost_fast(week, assignment, durations):
                   +C_UNDER*np.maximum(CAPACITY-room_load,0.)).sum())
 
 
-def library_value(items,libraries,d,actual,lam,w,penalize=None):
-    """True finite-library envelope, with full unused-roster idle cost."""
-    total=0.
-    for key,c,rows in items:
-        if not libraries.get(key):
-            raise ValueError("Every component needs a feasible schedule")
-        segment=d[rows]
-        best=min(planned_cost_fast(c,z,segment) for z in libraries[key])
-        e=c.actual-segment
-        total+=best+(C_OVER*np.maximum(e,0.)+
-                     C_UNDER*np.maximum(-e,0.)).sum()
-    weights=np.ones(len(w)) if penalize is None else np.asarray(penalize,float)
-    return float(total/len(items)+lam*np.dot(weights,np.abs(w)))
-
-
-def choose_library_schedules(items,libraries,d):
-    """Touch the current LIBRARY surrogate, not a guessed global optimum."""
-    selected={}
-    for key,c,rows in items:
-        costs=[planned_cost_fast(c,z,d[rows]) for z in libraries[key]]
-        pos=min(range(len(costs)),key=lambda j:(costs[j],tuple(libraries[key][j])))
-        selected[key]=libraries[key][pos]
-    return selected
 
 
 def _save(path,payload):
@@ -380,12 +186,12 @@ def _save(path,payload):
 
 
 class ConvexEpigraphQP:
-    """Reusable exact convex epigraph QP for CASE, DISPLAY and fixed VF."""
+    """Reusable exact convex epigraph QP for POST and fixed VF."""
 
     def __init__(self, objective, lower, upper):
         import gurobipy as gp
         from gurobipy import GRB
-        if objective.mode not in ("CASE","DISPLAY","VF"):
+        if objective.mode not in ("POST","VF"):
             raise ValueError("Exact QP requires a supported DC mode")
         self.gp=gp
         self.GRB=GRB
@@ -422,9 +228,9 @@ class ConvexEpigraphQP:
                 N=N+minus@hinge
         A=m.addMVar(n,lb=-GRB.INFINITY,name="case_envelope")
         e=objective.actual-objective.booked
-        factor=(objective.map.alpha if objective.mode=="DISPLAY" else 1.)
-        m.addConstr(A >= P/factor,name="case_P")
-        m.addConstr(A >= e+N/factor,name="case_e_plus_N")
+        m.addConstr(A >= P, name="case_P")
+        m.addConstr(A >= e+N, name="case_e_plus_N")
+
         if objective.accuracy_mu:
             a=objective.map.alpha
             B=m.addMVar(n,lb=-GRB.INFINITY,name="display_accuracy_envelope")
@@ -432,32 +238,24 @@ class ConvexEpigraphQP:
             m.addConstr(B>=e+N/a,name="display_accuracy_minus")
         if objective.mode=="VF":
             S=objective.rooms
-            counts=np.diff(S.indptr)
-            offset=S@objective.booked+TURNOVER*np.maximum(counts-1,0)-CAPACITY
-            sp=S@P
-            sn=S@N
-            O=m.addMVar(S.shape[0],lb=-GRB.INFINITY,name="overtime_dc")
-            I=m.addMVar(S.shape[0],lb=-GRB.INFINITY,name="idle_dc")
-            m.addConstr(O>=offset+sp,name="overtime_P")
-            m.addConstr(O>=sn,name="overtime_N")
-            m.addConstr(I>=sn-offset,name="idle_N")
-            m.addConstr(I>=sp,name="idle_P")
+            offset = S @ objective.booked - CAPACITY
+            sp, sn = S @ P, S @ N
+            O = m.addMVar(S.shape[0], lb=-GRB.INFINITY, name="overtime_dc")
+            m.addConstr(O >= offset + sp, name="overtime_P")
+            m.addConstr(O >= sn, name="overtime_N")
+
         absw=m.addMVar(p,lb=0.,name="abs_coeff")
         m.addConstr(absw>=self.w)
         m.addConstr(absw>=-self.w)
-        if objective.mode=="DISPLAY":
-            self.base_G=(2./objective.components)*A.sum() \
-                -float(e.sum())/objective.components \
-                +objective.lam*(objective.penalize@absw)
+        if objective.mode == "POST":
+            self.base_G = (2. * A.sum() - float(e.sum())) / objective.weeks
         else:
-            self.base_G=(KAPPA/objective.components)*A.sum() \
-                -C_UNDER*float(e.sum())/objective.components \
-                +objective.lam*(objective.penalize@absw)
-        if objective.mode=="VF":
-            self.base_G+=(C_OVER*O.sum()+C_UNDER*I.sum())/objective.components
+            self.base_G = (A.sum() + O.sum()) / objective.weeks
+        self.base_G += objective.lam * (objective.penalize @ absw)
+
         if objective.accuracy_mu:
             self.base_G+=objective.accuracy_mu*(
-                2.*B.sum()-float(e.sum()))/objective.components
+                2.*B.sum()-float(e.sum()))/objective.weeks
 
     def solve(self, center, gradient, prox):
         center=np.asarray(center,float)
@@ -582,7 +380,7 @@ def pdca(objective, start, *, radius=64., outer=25, prox=1e-3,
         print(f"{progress_label} pDCA: setting up optimizer "
               f"(maximum {outer} steps)",flush=True)
     solver=(ConvexEpigraphQP(objective,lower,upper)
-            if objective.mode in ("CASE","DISPLAY","VF") and backend=="gurobi" else None)
+            if objective.mode in ("POST","VF") and backend=="gurobi" else None)
     if progress_label:
         print(f"{progress_label} pDCA: optimizer ready after "
               f"{time.perf_counter()-started:.1f}s",flush=True)
@@ -638,184 +436,79 @@ def pdca(objective, start, *, radius=64., outer=25, prox=1e-3,
 
 
 
-def mm_vf(items, booked, X, response_map, actual, *,
-          start, root, lam, initial_libraries=None, iterations=30, radius=100.,
-          pdca_steps=50, max_cuts=80, backend="gurobi",
-          solve_plans=None, penalize=None, accuracy_mu=0.,
-          accuracy_reference=None, accuracy_budget=.05,
-          accuracy_gate=True, require_complete_deployment=False):
-    """Direct MM/pDCA for EXACT VF; no finite-library approximation.
-
-    Each iteration solves the planner at current reviewed durations and uses
-    its feasible assignments to majorize the exact value function. A new
-    parameter vector is accepted only when the fixed-schedule decrease is
-    strictly larger than the certified aggregate planner gap. Historical
-    schedule libraries are never consulted or maintained.
-    """
-    X=np.asarray(X,float)
-    booked=np.asarray(booked,float)
-    actual=np.asarray(actual,float)
-    theta=np.asarray(start,float)
-    if X.shape[0]!=len(booked) or theta.shape!=(X.shape[1],):
-        raise ValueError("Direct VF feature/start dimension mismatch")
-    if not np.isfinite(theta).all() or np.any(np.abs(theta)>radius):
-        raise ValueError("Direct VF initial coefficients outside bounds")
-    penalty=(np.r_[0.,np.ones(X.shape[1]-1)] if penalize is None
-             else np.asarray(penalize,float))
-    if (penalty.shape!=(X.shape[1],) or penalty[0]!=0.
-            or not np.isfinite(penalty).all() or np.any(penalty<0.)):
-        raise ValueError("Invalid VF penalty weights")
-    if solve_plans is None:
-        raise ValueError("Planner callback required")
-    if not(np.isfinite(accuracy_mu) and accuracy_mu>=0 and
-           np.isfinite(accuracy_budget) and accuracy_budget>=0):
-        raise ValueError("Invalid displayed-accuracy budget or multiplier")
-    def displayed_accuracy(w):
-        displayed=booked+response_map.display(X@np.asarray(w,float))
-        error=actual-displayed
-        return float(np.abs(error).sum()/len(items))
-    initial_accuracy=displayed_accuracy(theta)
-    legacy=(accuracy_reference is None and accuracy_mu==0.
-            and not require_complete_deployment and accuracy_gate)
-    if accuracy_reference is None:
-        accuracy_reference=initial_accuracy
-    accuracy_reference=float(accuracy_reference)
-    if not np.isfinite(accuracy_reference) or accuracy_reference<=0:
-        raise ValueError("Missing positive displayed-accuracy reference")
-    accuracy_limit=(1.e30 if legacy else
-                    accuracy_reference*(1.+accuracy_budget))
-    if accuracy_gate and initial_accuracy>accuracy_limit+1e-7:
-        raise ValueError("Starting policy violates displayed-accuracy budget")
-    root=Path(root)
-    root.mkdir(parents=True,exist_ok=True)
-    status=root/"vf_direct_progress.json"
-    spec=(dict(policy_spec="decision_aware_direct_zero_turnover_v1")
-          if legacy else
-          dict(policy_spec="decision_aware_accuracy_display_v1",
-              accuracy_mu=float(accuracy_mu),
-              accuracy_reference=float(accuracy_reference),
-              accuracy_budget=float(accuracy_budget),
-              accuracy_gate=bool(accuracy_gate),
-              accuracy_limit=float(accuracy_limit)))
-    if status.exists():
-        state=json.loads(status.read_text())
-        if any(state.get(k)!=v for k,v in spec.items()):
-            raise ValueError("Incompatible accuracy-VF checkpoint; use new directory")
-        theta=np.asarray(state["theta"],float)
-        if theta.shape!=start.shape:
-            raise ValueError("Direct VF checkpoint dimension mismatch")
-    else:
-        state=dict(theta=theta.tolist(),history=[],**spec,status="RUNNING")
-    if state.get("status") in ("NO_CONFIRMED_IMPROVEMENT",
-                               "ACCURACY_BUDGET_BLOCKED",
-                               "RELATIVE_IMPROVEMENT","OUTER_ITERATION_CAP"):
-        print("VF: reusing completed direct-MM checkpoint",flush=True)
+def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
+          iterations=30, radius=100., pdca_steps=50, max_cuts=80,
+          backend="gurobi", solve_plans, accuracy_mu=0.):
+    """Direct MM: accept only improvements exceeding the normalized planner gap."""
+    weeks = len({str(c.monday) for _, c, _ in items})
+    root = Path(root)
+    status = root / "vf_direct_progress.json"
+    theta = np.asarray(start, float)
+    if theta.shape != (X.shape[1],) or not np.isfinite(theta).all() or np.any(np.abs(theta) > radius):
+        raise ValueError("Invalid initial coefficients")
+    state = json.loads(status.read_text()) if status.exists() else dict(
+        theta=theta.tolist(), history=[], status="RUNNING")
+    theta = np.asarray(state["theta"], float)
+    if state["status"] != "RUNNING":
         return state
-    run_started=time.perf_counter()
-    for outer in range(len(state["history"]),iterations):
-        tick=time.perf_counter()
-        d=booked+response_map.correction(X@theta)
-        candidates=solve_plans(items,d,outer)
-        selected={}
-        gaps=[]
-        unresolved=0
-        for key,c,rows in items:
-            candidate=candidates.get(key)
-            if candidate is None or candidate.get("assignment") is None:
-                raise ValueError("Direct VF requires a feasible planner schedule")
-            if require_complete_deployment and not candidate.get("complete",False):
-                raise RuntimeError(
-                    f"VF training needs certified deployed squared-load/hash "
-                    f"schedule for {key}: {candidate.get('status')}; "
-                    "increase --plan-seconds and use a new output directory")
-            z=list(map(int,candidate["assignment"]))
-            from surgery.weekly_planner import loads
-            loads(c,z,d[rows])
-            primal=planned_cost_fast(c,z,d[rows])
-            dual=candidate.get("bound")
-            if dual is None or not np.isfinite(dual) or float(dual)>primal+1e-5:
-                raise ValueError("Direct VF requires a valid lower bound")
-            selected[key]=z
-            gaps.append(max(0.,primal-max(0.,float(dual))))
-            unresolved+=not bool(candidate.get("complete",False))
-        S,_=room_matrix(items,selected,len(booked))
-        objective=DCObjective(booked,X,np.zeros_like(booked),response_map,
-                              mode="VF",actual=actual,components=len(items),
-                              rooms=S,lam=lam,penalize=penalty,
-                              accuracy_mu=accuracy_mu)
-        before=float(objective.value(theta))
-        gap=float(np.sum(gaps)/len(items))
-        fitted=pdca(objective,theta,radius=radius,outer=pdca_steps,
-                    max_cuts=max_cuts,tolerance=1e-7,backend=backend)
-        trial=np.asarray(fitted["weights"],float)
-        after=float(objective.value(trial))
-        decrease=before-after
-        tolerance=1e-8*max(1.,abs(before))
-        trial_accuracy=displayed_accuracy(trial)
-        budget_met=bool(trial_accuracy<=accuracy_limit+1e-7)
-        feasible=bool(not accuracy_gate or budget_met)
-        fraction=1.
-        if accuracy_gate and not feasible:
-            # Backtrack the pDCA proposal along the feasible CASE-to-VF
-            # coefficient path. Accept only if both hard feasibility and
-            # the original certified MM decrease test hold.
-            full_trial=trial.copy()
-            for k in range(1,15):
-                fraction=2.**(-k)
-                candidate=theta+fraction*(full_trial-theta)
-                acc=displayed_accuracy(candidate)
-                changed=float(objective.value(candidate))
-                if (acc<=accuracy_limit+1e-7 and
-                    before-changed>gap+tolerance):
-                    trial=candidate
-                    trial_accuracy=acc
-                    after=changed
-                    decrease=before-after
-                    feasible=True
-                    break
-        accepted=bool(decrease>gap+tolerance and feasible)
-        row=dict(outer=outer+1,majorizer_before=before,
-                 majorizer_after=after,majorizer_decrease=float(decrease),
-                 certified_planner_gap=gap,uncertified_planner_instances=int(unresolved),
-                 guaranteed_penalized_objective_decrease_lower_bound=
-                    float(decrease-gap),
-                 # Without the penalty this also certifies exact VF descent.
-                 # With mu>0 it DOES NOT certify descent of unpenalized VF.
-                 guaranteed_exact_vf_decrease_lower_bound=(
-                    float(decrease-gap) if accuracy_mu==0. else None),
-                 objective_kind=("exact_VF" if accuracy_mu==0.
-                                 else "exact_VF_plus_mu_displayed_MAE"),
-                 accepted=accepted,
-                 displayed_accuracy_before=displayed_accuracy(theta),
-                 displayed_accuracy_trial=trial_accuracy,
-                 displayed_accuracy_limit=accuracy_limit,
-                 accuracy_feasible=bool(trial_accuracy<=accuracy_limit+1e-7),
-                 accuracy_gate_active=bool(accuracy_gate),
-                 backtracking_fraction=float(fraction),
-                 pdca_status=fitted["status"],
-                 inner=fitted["iterations"],schedules=len(selected),
-                 elapsed_seconds=round(time.perf_counter()-tick,3))
+    for outer in range(len(state["history"]), iterations):
+        tick = time.perf_counter()
+        d = response_map.reviewed(X @ theta)
+        candidates = solve_plans(items, d, outer)
+        selected, gap, planned, realized = {}, 0., 0., 0.
+        from .weekly_planner import loads
+        for key, c, rows in items:
+            candidate = candidates[key]
+            z = candidate["assignment"]
+            loads(c, z, d[rows])
+            primal = planned_cost_fast(c, z, d[rows])
+            bound = float(candidate["bound"])
+            if not np.isfinite(bound) or bound > primal + 1e-5:
+                raise ValueError("Invalid planner lower bound")
+            gap += max(0., primal - max(0., bound))
+            planned += np.maximum(loads(c, z, d[rows]) - CAPACITY, 0.).sum()
+            realized += np.maximum(loads(c, z, c.actual) - CAPACITY, 0.).sum()
+            selected[key] = z
+        gap /= KAPPA * weeks
+        S, _ = room_matrix(items, selected, len(booked))
+        objective = DCObjective(booked, X, np.zeros_like(booked), response_map,
+                                mode="VF", actual=actual, weeks=weeks, rooms=S,
+                                lam=lam, accuracy_mu=accuracy_mu)
+        before = objective.value(theta)
+        fitted = pdca(objective, theta, radius=radius, outer=pdca_steps,
+                      max_cuts=max_cuts, tolerance=1e-7, backend=backend)
+        trial = np.asarray(fitted["weights"], float)
+        after = objective.value(trial)
+        decrease = before - after
+        accepted = bool(decrease > gap + 1e-8 * max(1., abs(before)))
+        shown_error = actual - booked - response_map.display(X @ theta)
+        error = actual - d
+        row = dict(outer=outer+1, weights=theta.tolist(), majorizer_before=before,
+                   majorizer_after=after, majorizer_decrease=decrease,
+                   certified_planner_gap=gap, accepted=accepted,
+                   guaranteed_penalized_objective_decrease_lower_bound=decrease-gap,
+                   guaranteed_exact_vf_decrease_lower_bound=decrease-gap if not accuracy_mu else None,
+                   planned_overtime=float(planned), realized_overtime=float(realized),
+                   underestimation=float(np.maximum(error, 0.).sum()),
+                   overestimation=float(np.maximum(-error, 0.).sum()),
+                   displayed_mae=float(np.abs(shown_error).mean()),
+                   post_review_mae=float(np.abs(error).mean()),
+                   lambda_penalty=float(lam*np.abs(theta[1:]).sum()),
+                   mu_penalty=float(accuracy_mu*np.abs(shown_error).sum()/weeks),
+                   pdca_status=fitted["status"], inner=fitted["iterations"],
+                   elapsed_seconds=time.perf_counter()-tick)
         state["history"].append(row)
         if accepted:
-            theta=trial
-            state["theta"]=theta.tolist()
-        state["status"]="RUNNING"
-        _save(status,state)
-        print(f"VF direct-MM {outer+1}/{iterations}: majorizer "
-              f"{before:.6f} -> {after:.6f}; planner gap={gap:.6g}; "
-              f"unresolved={unresolved}; accepted={accepted}; "
-              f"elapsed={row['elapsed_seconds']:.1f}s; "
-              f"total={time.perf_counter()-run_started:.1f}s",flush=True)
+            theta = trial
+            state["theta"] = theta.tolist()
         if not accepted:
-            state["status"]=("ACCURACY_BUDGET_BLOCKED"
-                             if not feasible else "NO_CONFIRMED_IMPROVEMENT")
-            _save(status,state)
+            state["status"] = "NO_CONFIRMED_IMPROVEMENT"
+        elif decrease / max(1., abs(before)) < 1e-6:
+            state["status"] = "RELATIVE_IMPROVEMENT"
+        elif outer + 1 == iterations:
+            state["status"] = "OUTER_ITERATION_CAP"
+        _save(status, state)
+        print(f"VF {outer+1}/{iterations}: {before:.6f} -> {after:.6f}; gap={gap:.6g}; accepted={accepted}", flush=True)
+        if state["status"] != "RUNNING":
             break
-        if decrease/max(1.,abs(before))<1e-6:
-            state["status"]="RELATIVE_IMPROVEMENT"
-            _save(status,state)
-            break
-    else:
-        state["status"]="OUTER_ITERATION_CAP"
-        _save(status,state)
     return state

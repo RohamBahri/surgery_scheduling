@@ -15,7 +15,7 @@ from .weekly_data import Week
 CAPACITY = 480.
 TURNOVER = float(os.environ.get('SURGERY_TURNOVER_MINUTES', '0'))
 RELAX_REQUIRED_DAYS = os.environ.get('SURGERY_RELAX_REQUIRED_DAYS','0') == '1'
-OVERTIME = 1.75
+from .costs import C_OVER as OVERTIME
 
 
 @dataclass
