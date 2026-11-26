@@ -161,12 +161,12 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cv=False,
     return w
 
 
-def solve_with_retry(cache, items, durations, tag, args):
-    plans = cache.solve(items, durations, tag, tie=True)
+def solve_with_retry(cache, items, durations, tag, args, tie=True):
+    plans = cache.solve(items, durations, tag, tie=tie)
     unresolved = [(key, c, rows) for key, c, rows in items if not plans[key]["complete"]]
     if unresolved and args.retry_seconds > args.plan_seconds:
         retry = training.PlannerCache(args.out, args.cores, args.retry_seconds)
-        plans.update(retry.solve(unresolved, durations, tag+"_retry", tie=True))
+        plans.update(retry.solve(unresolved, durations, tag+"_retry", tie=tie))
     failed = [key for key, _, _ in items if not plans[key]["complete"]]
     if failed:
         raise RuntimeError(f"{tag}: {len(failed)} uncertified components; first={failed[:3]}")
@@ -186,7 +186,7 @@ def train_all(ctx, X, args, selected):
     cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
     actual = ctx["fit"]["actual"]
     # Hindsight only needs a certified primary optimum, not a deployed tie.
-    plans = solve_with_retry(cache, ctx["train"], actual, "training_hindsight", args)
+    plans = solve_with_retry(cache, ctx["train"], actual, "training_hindsight", args, tie=False)
     hindsight = sum(evaluate(c, plans[key]["assignment"], c.actual)["overtime"]
                     for key, c, _ in ctx["train"])
     for scenario in args.scenarios:

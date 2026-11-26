@@ -1,168 +1,39 @@
-# Surgeon-aware operating-room scheduling study
+# UHN surgery planning: revised retrospective experiment
 
-One retrospective research experiment on the UHN 2011–2013 operating-room
-workbook. The project learns case-duration recommendations that pass through
-a **specified** surgeon response before a weekly mixed-integer planner.
+One dataset, three learned policies (Accuracy-trained, Response-aware, Decision-aware), and three references (Booked, Perfect advice, Hindsight). The fixed roster, eligibility reconstruction, hash tie rule and common structural features are unchanged.
 
-**This is not a clinical deployment tool.** The historical data contain no
-responses to displayed advice. Every behavioral result is conditional on
-assumptions, and January–June 2013 was inspected during development (an
-exploratory retrospective evaluation, not an untouched holdout).
+## Run
 
-## Installation
-
-Python 3.12 and a working Gurobi license:
+Use Python and the dependencies in requirements-lock.txt, with a working full Gurobi license for the real study. Keep the workbook and all generated artifacts outside version control.
 
 ```bash
 python -m pip install -r requirements-lock.txt
 python -m pip install -e . --no-deps
 python -m pytest -q
+python -m pilot.prepare_data --workbook /path/to/UHNOperating_RoomScheduling2011-2013.xlsx
+python -m pilot.experiment --stage cv --cores 15
+python -m pilot.experiment --stage train --cores 15
+python -m pilot.experiment --stage evaluate --cores 15
+python -m pilot.experiment --stage stress --cores 15
+python -m analysis.report
 ```
 
-Keep the private workbook under `data/`; all data and outputs under
-`data/` and `artifacts/` are ignored by Git.
+Use `--stage all` to combine the four experiment stages. `--help` lists the settings. Keep the same settings and output directory when resuming. The default directory is `artifacts/paper_v2`; old contexts and checkpoints are incompatible. Time a development run in a separate directory with a small candidate grid before committing to the full search. The final test outcomes must not select settings.
 
-## Reproduce the paper experiment
+## Scientific specification
 
-Run these commands at the repository root. The training and scheduling steps
-are substantial; they run locally on the research machine, not in GitHub CI.
+- Chronological 75/25 by complete calendar weeks (78/26); five contiguous training-only CV folds. Each training fold fits statistical features offline, excluding the case's own date; validation and test features use the fitting sample only. The structural scaler is fitted on the fitting sample.
+- All methods use the same feature definitions (28 case plus 6 structural features in the full cohort; fold dimensions may differ when a service is absent).
+- Accuracy-trained: one regularized LAD LP per context and candidate, uncapped displayed correction except positivity; final coefficients are shared across all scenarios and initialize both other methods. The LP fits raw booking errors; the validation score uses the actual positive displayed duration.
+- Response-aware: ordinary post-review MAE plus coefficient and displayed-accuracy penalties.
+- Decision-aware: the normalized VF core (planned overtime plus total post-review underestimation) plus the same types of penalties; direct MM/pDCA with normalized planner-gap certificates.
+- No fixed empirical accuracy budget. Tune lambda and mu using method-specific held-out criteria, with one behavioral scenario (0.8,60). Screening uses two folds for DA, then five for finalists; CV uses reduced MM budgets. Initial grids are in the CLI.
+- Response-aware, Decision-aware and Perfect advice cap displayed corrections at the credibility radius, with case-specific lower bound ensuring positive durations. Every learned policy faces the same three-regime actual response, rho=1. AT is never re-clipped to credibility, including in stress tests.
+- Costs: overtime 1.5, idle 1; core training losses averaged by calendar week.
+- Ten nominal scenarios, shared Booked and Hindsight references, frozen-display adoption and credibility tests. No extra benchmarks or planner sensitivity experiments.
 
-**1. Prepare the single dataset**
+## Outputs
 
-```bash
-python -m pilot.prepare_data \
-  --workbook data/UHNOperating_RoomScheduling2011-2013.xlsx \
-  --out artifacts/context.pkl
-```
+The experiment writes candidate scores, selected hyperparameters, policy coefficients, MM trajectories, and complete case/block/component results. Planner checkpoints are content-based and shared across stages. Evaluation retries uncertified components and stops rather than silently discarding weeks. The reporting command writes weekly, hospital and overall summaries, booking-error threshold tables, paired differences, stability diagnostics and figures. Optional `--bootstrap` computes conditional paired weekly and moving-block intervals from saved observations only.
 
-This creates the case features, surgeon-eligible scheduling components and
-auditable cohort/quality tables. It uses July 2011–December 2012 for training
-and January–June 2013 for evaluation. Headline descriptive statistics summarize
-**the entire retained 2011–2013 cohort**, not just the fitting sample.
-
-**2. Tune the L1 penalties on earlier training data**
-
-```bash
-python -m pilot.tune \
-  --workbook data/UHNOperating_RoomScheduling2011-2013.xlsx \
-  --out artifacts/lambda_tuning --cores 15
-```
-
-This creates an independent July 2011–June 2012 fitting and July–December
-2012 validation split, excluding **all 2013 source records before feature
-construction**, using eight evenly spaced validation weeks for economical
-weekly cost comparisons. It screens λ = 0.03, 0.1, 0.3 separately for
-Response-aware and Decision-aware, under two anchor response assumptions.
-Decision-aware uses shortened fits **only for screening**. Candidate L1 penalties
-must satisfy the 5% displayed-accuracy safeguard on the tuning fit data
-(with the common tuning multiplier μ=2). The chosen λ for each method is shared
-across the final scenarios. Tuning aborts if no accuracy-feasible setting is
-fully certified; it never silently selects an infeasible one. No 2013 outcomes are used
-for tuning. The selected file is `artifacts/lambda_tuning/selected_hyperparameters.json`.
-
-**3. Train and evaluate the eight prespecified response scenarios**
-
-```bash
-python -u -m pilot.experiment --stage all \
-  --context artifacts/context.pkl \
-  --tuning artifacts/lambda_tuning/selected_hyperparameters.json \
-  --out artifacts/paper_experiment --cores 15 --plan-seconds 300
-```
-
-To split a run across sessions, use `--stage train` followed by
-`--stage evaluate` with *exactly the same arguments and output directory*.
-Finished policy and scheduling checkpoints are reused only when their
-scientific settings match. Use a new output directory after changing settings.
-
-Default assumptions:
-
-- Saturating surgeon response; adoption α = 0.5 or 0.8 with credibility
-  thresholds h = 20, 30 or 60 minutes, plus (0.3, 15) and (0.8, 90).
-- Weekly physical room-days with fixed 480-minute capacity, no turnover,
-  eligibility restrictions and relaxed observed surgeon-day retention.
-- Primary scheduling cost: 1 × idle minutes + 1.75 × overtime minutes.
-- A deterministic hash chooses among optimal primary schedules.
-- Shared 83 features (77 case features + 6 structural planning features) for
-  all three learned comparators.
-- A displayed-duration accuracy safeguard of 5% relative to the *fitted*,
-  non-globally-certified Accuracy-trained reference.
-- Scenario-specific accuracy-penalty μ selected using training data only.
-  The default tries 2, then 4 and 8 if necessary; alternative candidate
-  lists can be supplied explicitly.
-
-The comparison consists of exactly six policies:
-
-| Paper name | Description |
-|---|---|
-| Booked | Planner uses the surgeon's historical duration |
-| Accuracy-trained | Fitted displayed-duration MAE policy; ignores planning |
-| Response-aware | Asymmetric case-local post-review loss; no scheduling in training |
-| Decision-aware | Proposed direct value-function MM/pDCA policy |
-| Perfect advice | Hindsight accuracy-optimal displayed advice subject to surgeon review |
-| Hindsight | Planner uses realized durations directly |
-
-Perfect advice is an **informative hindsight benchmark**, not a guaranteed
-scheduling-cost lower bound. Hindsight is the unrestricted cost reference.
-An expensive bilevel "best under review" method is intentionally excluded.
-
-Results are aggregated over **complete calendar weeks certified for every
-method and scenario**. Missing components are never interpreted as complete
-weekly totals. The experiment saves component- and week-level results and
-paired bootstrap intervals for every policy against Booked and for Decision-aware
-against the other learned policies. Prediction MAE is in minutes per case; scheduling
-cost, overtime and idle time are reported per calendar week.
-
-**4. Test response misspecification without retraining**
-
-```bash
-python -u -m pilot.experiment --stage cross-evaluate \
-  --context artifacts/context.pkl \
-  --tuning artifacts/lambda_tuning/selected_hyperparameters.json \
-  --out artifacts/paper_experiment --cores 15 --plan-seconds 300
-```
-
-Two representative trained scenarios are evaluated with lower actual
-acceptance and with a nonmonotone true response with a lower threshold.
-**Displayed recommendations stay fixed** when the true response changes.
-Stress-test comparisons also use paired calendar-week bootstrap intervals.
-
-**5. Generate tables, figures and the source-of-truth numbers**
-
-```bash
-python -m analysis.report \
-  --run artifacts/paper_experiment --context artifacts/context.pkl
-```
-
-This consumes frozen results without calling an optimizer. Outputs under
-`artifacts/paper_experiment/publication/` include:
-
-- `numbers.json`: verified numerical source for paper revisions;
-- `tables/*.csv`: main results, weekly comparisons, site breakdowns,
-  accuracy statistics, reachability limits, bound diagnostics and paired uncertainty;
-- `figures/*.svg` and `*.png`: accuracy versus weekly cost,
-  savings by scenario, overtime/idle, weekly differences and booking errors;
-- `summary.md`: concise overview.
-
-Not every generated table or figure must be included in the manuscript.
-
-## Repository layout
-
-| Path | Purpose |
-|---|---|
-| `surgery/data.py` | Audited cohort and leakage-conscious history features |
-| `surgery/weekly_data.py` | Eligible room-day weeks and independent components |
-| `surgery/weekly_planner.py` | Scheduling model, load, and cost identity |
-| `surgery/schedule_solver.py` | Exact primary solver, deterministic tie-breaking, certificates |
-| `surgery/learning.py` | Surgeon response, DC objectives, pDCA, value-function majorization |
-| `surgery/features.py` | Six structural planning-context features |
-| `pilot/prepare_data.py` | Single-workbook study context |
-| `pilot/tune.py` | Training-only L1 screening |
-| `pilot/experiment.py` | Main six-policy, eight-scenario run |
-| `pilot/policy_runner.py` | Reusable single-policy training invocation |
-| `pilot/policy_training.py` | Direct decision-aware training and planner cache |
-| `pilot/response_stress.py` | Fixed-display behavioral stress tests |
-| `pilot/operational_audit.py` | Difficult room-load diagnostics |
-| `analysis/report.py` | CSV/JSON and SVG/PNG publication outputs |
-
-The code intentionally does not support unrelated datasets, large-scale
-services or a zoo of alternative learning algorithms.
+The cohort and evaluation are retrospective. Historical results have been examined during development; the later weeks are not an untouched prospective sample.
