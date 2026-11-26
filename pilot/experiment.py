@@ -225,6 +225,7 @@ def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cach
              for m, d in durations.items()}
     components, blocks, cases = [], [], []
     frame = ctx.get("evaluation_frame")
+    procedures = frame.procedure.astype(str).to_numpy() if frame is not None else None
     for key, c, rows in items:
         booked_z = np.asarray(plans["BOOKED"][key]["assignment"])
         hindsight = evaluate(c, plans["HINDSIGHT"][key]["assignment"], c.actual)["overtime"]
@@ -301,7 +302,7 @@ def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cach
                 bounded = m in ("RESPONSE_AWARE", "DECISION_AWARE", "PERFECT_ADVICE")
                 cases.append(dict(**common, case_id=int(c.case_ids[i]),
                     surgeon=c.surgeon_ids[int(c.surgeon[i])],
-                    procedure=str(frame.iloc[pos].procedure) if frame is not None else "",
+                    procedure=procedures[pos] if procedures is not None else "",
                     booked=b[pos], actual=c.actual[i], raw_correction=raw[i],
                     displayed_correction=displays[m][pos], displayed=shown[i],
                     implemented_correction=p[i]-b[pos], reviewed=p[i],

@@ -1,6 +1,7 @@
 """Five contiguous offline folds; one behavioral scenario; staged parameter search."""
 from __future__ import annotations
 
+import json
 import pickle
 import sys
 
@@ -33,8 +34,10 @@ def fold_contexts(ctx, folder):
                         for key, c, _ in ctx["train"] if (str(c.monday) in held_weeks) == is_held]
             result = make_context(fit_frame, held_frame, select(fit_frame, False),
                                   select(held_frame, True))
-            with file.open("wb") as stream:
+            temp = file.with_suffix(".tmp")
+            with temp.open("wb") as stream:
                 pickle.dump(result, stream, protocol=pickle.HIGHEST_PROTOCOL)
+            temp.replace(file)
         with file.open("rb") as stream:
             result = pickle.load(stream)
         yield result
@@ -89,7 +92,7 @@ def tune(ctx, args):
     at = rank("ACCURACY_TRAINED", [(l, 0.) for l in args.lambdas], all_folds)[0]
     selected["ACCURACY_TRAINED"] = dict(lam=at[0])
     for i in all_folds:
-        starts[i] = np.asarray(__import__("json").loads(
+        starts[i] = np.asarray(json.loads(
             (directory/f"fold{i}"/"ACCURACY_TRAINED"/f"l{at[0]:g}_m0"/"policy.json").read_text())["weights"])
     for method in exp.LEARNED[1:]:
         screening = [0, 4] if method == "DECISION_AWARE" else all_folds

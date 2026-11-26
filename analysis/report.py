@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
 from pathlib import Path
 
 import numpy as np
@@ -212,6 +213,15 @@ def report(run: Path, context: Path, output: Path, bootstrap=False):
     if set(components.method) != set(METHODS):
         raise ValueError("Expected all six methods and references")
     check_coverage(components)
+    contract = json.loads((run/"experiment_contract.json").read_text())
+    from pilot.experiment import scenario_id
+    expected_scenarios = {scenario_id(*pair) for pair in contract["scenarios"]}
+    if set(components.scenario) != expected_scenarios:
+        raise ValueError("Main evaluation does not contain every configured scenario")
+    with context.open("rb") as stream:
+        expected_components = {key for key, _, _ in pickle.load(stream)["eval"]}
+    if set(components.component) != expected_components:
+        raise ValueError("Main evaluation does not contain every test component")
     weekly, summary = summarize(components)
     _, hospital = summarize(components, by_site=True)
     for name, table in [("weekly_results", weekly), ("main_results", summary),
@@ -219,6 +229,7 @@ def report(run: Path, context: Path, output: Path, bootstrap=False):
         table.to_csv(run/f"{name}.csv", index=False)
         table.to_csv(tables/f"{name}.csv", index=False)
     paired_analysis(weekly, tables, bootstrap)
+    (run/"scenario_contrasts.csv").write_bytes((tables/"scenario_contrasts.csv").read_bytes())
     main_figures(summary, weekly, figures)
     retained = context.parent/"retained_cases.csv"
     data = descriptive_statistics(pd.read_csv(retained), tables, figures) if retained.exists() else {}

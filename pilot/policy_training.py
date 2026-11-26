@@ -9,6 +9,7 @@ from multiprocessing import get_context
 import numpy as np
 from scipy import sparse
 from scipy.optimize import linprog
+from surgery import weekly_planner
 from surgery.weekly_planner import evaluate, loads
 from surgery.features import booked_plan_features, feature_names, standardize_features
 from surgery.costs import C_OVER, C_UNDER
@@ -74,8 +75,7 @@ class PlannerCache:
             structure = repr((str(key), c.slots, c.case_ids.tolist(),
                 c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
                 self.seconds, tie, "paper_v2_hash", C_OVER, C_UNDER,
-                float(__import__("surgery.weekly_planner", fromlist=["TURNOVER"]).TURNOVER),
-                bool(__import__("surgery.weekly_planner", fromlist=["RELAX_REQUIRED_DAYS"]).RELAX_REQUIRED_DAYS)))
+                weekly_planner.TURNOVER, weekly_planner.RELAX_REQUIRED_DAYS))
             signature = sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
             path = dest / (signature + ".json")
 
