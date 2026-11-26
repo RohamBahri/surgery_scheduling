@@ -24,7 +24,7 @@ def test_zero_turnover_conservation_and_idle_on_empty_rooms():
     metric=evaluate(w,z,w.booked)
     assert metric["idle"]==480.
     assert metric["overtime"]==920.
-    assert metric["cost"]==pytest.approx(480.+1.75*920.)
+    assert metric["cost"]==pytest.approx(480.+1.5*920.)
 
 
 def test_necessary_capacity_and_eligibility_lower_bounds():
@@ -63,7 +63,7 @@ def test_direct_mm_accepts_only_proven_exact_vf_improvement(tmp_path,monkeypatch
         ((0,1),),((0,),),np.array([100.,100.]),
         np.array([120.,120.]),()).validate()
     X=np.ones((2,1))
-    response=ResponseDC(w.booked,.8,30.,180.,1.,link="saturating")
+    response=ResponseDC(w.booked,.8,30.)
     def solve(items,d,k):
         z=[0,0]
         return {"toy":dict(assignment=z,

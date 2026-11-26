@@ -34,12 +34,7 @@ def test_prepare_from_single_workbook(tmp_path):
     assert len(study["train"]) == 2 and len(study["eval"]) == 1
     assert (checkpoint.parent / "retained_cases.csv").is_file()
 
-    validation_checkpoint = tmp_path / "tuning" / "context.pkl"
-    tuning = prepare(file, validation_checkpoint, "2012-07-01", "2013-01-01")
-    assert tuning["metadata"]["end_date"] == "2013-01-01"
-    assert tuning["metadata"]["training_cases"] == 1
-    assert tuning["metadata"]["evaluation_cases"] == 1
-    assert tuning["held"]["case_id"].tolist() == [3]
-    retained = pd.read_csv(validation_checkpoint.parent / "retained_cases.csv")
-    assert len(retained) == 2
-    assert pd.to_datetime(retained.date).max() < pd.Timestamp("2013-01-01")
+    assert study["metadata"]["split_date"]=="2012-12-31"
+    assert len(study["metadata"]["train_weeks"])==78
+    assert len(study["metadata"]["test_weeks"])==26
+    assert not set(study["metadata"]["train_weeks"]) & set(study["metadata"]["test_weeks"])

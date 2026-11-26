@@ -1,13 +1,12 @@
-"""Optional small end-to-end pipeline smoke test, never uses private UHN data."""
+"""Small end-to-end synthetic run, including CV, training and reporting."""
 import json
 import pickle
-
 import numpy as np
+import pandas as pd
 import pytest
-
 from pilot import experiment
+from pilot.prepare_data import make_context
 from surgery.weekly_data import Week
-
 
 def gurobi_available():
     try:
@@ -22,51 +21,41 @@ def gurobi_available():
     except Exception:
         return False
 
-
 @pytest.mark.skipif(not gurobi_available(), reason="Gurobi license unavailable")
 def test_one_scenario_complete_training_and_reporting(tmp_path):
-    booked = np.array([140., 120.])
-    actual = np.array([120., 135.])
-    component = Week(
-        "TGH", "2012-01-02", ((0, "OR1"), (0, "OR2")),
-        np.array([10, 11]), ("S1",), np.array([0, 0]),
-        np.array([0, 1]), ((0, 1),), ((0,),),
-        booked, actual, ()).validate()
-    source = dict(
-        booked=booked, actual=actual, case_id=component.case_ids,
-        X=np.array([[1., .5], [1., -.5]]))
-    context = {
-        "fit": source, "held": source,
-        "H": np.zeros((2, 2)), "H_eval": np.zeros((2, 2)),
-        "train": [("toy", component, np.arange(2))],
-        "eval": [("toy", component, np.arange(2))],
-    }
-    checkpoint = tmp_path / "context.pkl"
-    with checkpoint.open("wb") as handle:
-        pickle.dump(context, handle)
-    artifacts = tmp_path / "run"
-    tuned = tmp_path / "selected_hyperparameters.json"
-    tuned.write_text(json.dumps(dict(lambda_decision=.1, lambda_response=.1,
-        candidates=[dict(method="DECISION_AWARE", lambda_value=.1,
-                         scenario="saturating_a0p5_h30",
-                         validation_weekly_cost=10., saving_vs_booked=2.)])))
-    run_arguments = [
-        "--context", str(checkpoint), "--out", str(artifacts),
-        "--tuning", str(tuned),
-        "--scenarios", "0.5:30", "--cores", "1",
-        "--plan-seconds", "5", "--retry-seconds", "5",
-        "--case-steps", "1", "--vf-outers", "1",
-        "--vf-pdca-steps", "1", "--mu-candidates", "2",
-    ]
-    experiment.main(run_arguments)
-    experiment.main(["--stage", "cross-evaluate", *run_arguments])
-    assert (artifacts / "stress_summary.csv").is_file()
-    assert (artifacts / "main_results.csv").is_file()
-    assert (artifacts / "weekly_results.csv").is_file()
+    def dataset(start,n,offset):
+        weeks=pd.date_range(start,periods=n,freq="W-MON")
+        frame=pd.DataFrame(dict(case_id=np.arange(2*n)+offset,date=weeks.repeat(2),
+            service="A",procedure=["P1","P2"]*n,surgeon="S1",
+            booked=np.tile([140.,120.],n),actual=np.tile([120.,135.],n)))
+        items=[]
+        for i,week in enumerate(weeks):
+            rows=np.arange(2*i,2*i+2)
+            c=Week("TGH",str(week.date()),((0,"OR1"),(0,"OR2")),
+                frame.case_id.to_numpy()[rows],("S1",),np.zeros(2,int),np.array([0,1]),
+                ((0,1),),((0,),),frame.booked.to_numpy()[rows],
+                frame.actual.to_numpy()[rows],()).validate()
+            items.append((str(week.date()),c,rows))
+        return frame,items,[str(w.date()) for w in weeks]
+    fit,train,train_weeks=dataset("2012-01-02",5,10)
+    held,test,test_weeks=dataset("2013-01-07",1,100)
+    ctx=make_context(fit,held,train,test)
+    ctx["metadata"]=dict(schema="paper_v2",train_weeks=train_weeks,test_weeks=test_weeks)
+    checkpoint=tmp_path/"context.pkl"
+    with checkpoint.open("wb") as stream:
+        pickle.dump(ctx,stream)
+    run=tmp_path/"run"
+    experiment.main(["--context",str(checkpoint),"--out",str(run),
+        "--scenarios","0.5:30","--cores","1","--plan-seconds","10",
+        "--retry-seconds","10","--case-steps","2","--vf-outers","1",
+        "--vf-pdca-steps","2","--cv-outers","1","--cv-pdca-steps","2",
+        "--lambdas","0","--mus","0"])
+    assert (run/"stress_component_results.csv").exists()
+    assert (run/"case_results.csv.gz").exists()
+    assert len(list(run.glob("accuracy/policy.json")))==1
     from analysis.report import report
-    output = artifacts / "publication"
-    report(artifacts, checkpoint, output)
-    assert (output / "numbers.json").is_file()
-    assert (output / "figures" / "accuracy_vs_weekly_cost.svg").is_file()
-    assert (output / "figures" / "lambda_validation.svg").is_file()
-    assert (output / "figures" / "surgeon_response.svg").is_file()
+    output=run/"publication"
+    report(run,checkpoint,output)
+    assert (run/"main_results.csv").exists()
+    assert (output/"numbers.json").exists()
+    assert (output/"figures"/"accuracy_vs_weekly_overtime.svg").exists()

@@ -1,11 +1,9 @@
-"""Contracts for the single-nominal-response CASE and VF library-MM study."""
+"""Exact response, DC, LAD, and direct-MM mathematical regression tests."""
 import numpy as np
 import pytest
 from scipy import sparse
-
-from surgery.learning import (
-    C_OVER, C_UNDER, ResponseDC, DCObjective, response, pdca,
-    room_matrix, library_value, mm_vf, choose_library_schedules)
+from surgery.learning import (C_OVER, C_UNDER, KAPPA, ResponseDC, DCObjective,
+    response, pdca, room_matrix, mm_vf, accuracy_display, perfect_display)
 
 
 def toy_week():
@@ -24,90 +22,6 @@ def test_three_regime_response_not_inverse_clip():
     assert np.sign(response(-60.))==-1.
 
 
-@pytest.mark.parametrize("cap",[20.,30.,180.])
-def test_exact_casewise_floor_breakpoint_compiler_and_minimum_display(cap):
-    b=np.array([.5,1.,2.,3.,8.,12.,20.,40.,100.,560.])
-    m=ResponseDC(b,.8,30.,cap,1.)
-    rng=np.random.default_rng(22)
-    grid=np.linspace(-300,300,1201)
-    for scalar in grid:
-        m.verify(np.full(len(b),scalar))
-    for _ in range(30):
-        u=rng.uniform(-250,250,len(b))
-        m.verify(u)
-    assert np.all(m.reviewed(np.full(len(b),-50.))>=1.)
-    if cap==180.:
-        # For b=2, a strong negative raw display induces the FLOOR,
-        # not the old artificial display clipping to 1-b.
-        assert m.reviewed(np.full(len(b),-30.))[2]==pytest.approx(1.)
-        # A sufficiently extreme display is REJECTED, not shortened.
-        assert m.reviewed(np.full(len(b),-180.))[2]==pytest.approx(2.)
-    assert np.max(abs(m.display(np.full(len(b),100.))))<=30.+1e-9
-
-
-def test_case_exact_dc_identity_against_direct_asymmetric_loss():
-    booked=np.array([2.,40.,120.,100.,9.])
-    actual=np.array([3.,66.,105.,130.,12.])
-    X=np.array([[1.,-1.],[1.,1.],[1.,0.],[1.,2.],[1.,-.5]])
-    m=ResponseDC(booked,.8,30.,180.,1.)
-    mask=np.array([0.,1.])
-    obj=DCObjective(booked,X,np.zeros(len(booked)),m,mode="CASE",
-                    actual=actual,components=3,lam=.003,penalize=mask)
-    rng=np.random.default_rng(74)
-    for _ in range(20):
-        w=rng.uniform(-200,200,size=2)
-        d=m.reviewed(X@w)
-        err=actual-d
-        direct=(C_OVER*np.maximum(err,0).sum()+
-                C_UNDER*np.maximum(-err,0).sum())/3+.003*abs(w[1])
-        assert obj.value(w)==pytest.approx(direct,rel=1e-10,abs=1e-8)
-
-
-def test_vf_fixed_schedule_exact_dc_identity_includes_unused_roster():
-    c=toy_week()
-    items=[("toy",c,np.arange(c.n))]
-    z={"toy":[0,0,0]}
-    S,counts=room_matrix(items,z,c.n)
-    assert list(counts)==[3,0]
-    X=np.column_stack((np.ones(c.n),np.array([-1.,2.,0.])))
-    base=np.array([50.,-70.,170.])
-    m=ResponseDC(c.booked,.8,30.,180.,1.)
-    obj=DCObjective(c.booked,X,base,m,mode="VF",actual=c.actual,
-                    components=1,rooms=S,lam=.01)
-    rng=np.random.default_rng(15)
-    from surgery.weekly_planner import evaluate
-    for _ in range(20):
-        w=rng.uniform(-30,30,size=2)
-        d=m.reviewed(base+X@w)
-        error=c.actual-d
-        direct=(evaluate(c,z["toy"],d)["cost"]+
-                (C_OVER*np.maximum(error,0)+C_UNDER*np.maximum(-error,0)).sum()
-                +.01*np.abs(w).sum())
-        assert obj.value(w)==pytest.approx(direct,rel=1e-10,abs=1e-8)
-
-
-def test_library_majorizer_is_touching_and_global_upper_bound():
-    c=toy_week();items=[("toy",c,np.arange(c.n))]
-    libraries={"toy":[[0,0,0],[0,1,1]]}
-    X=np.column_stack((np.ones(c.n),np.array([1.,-1.,.5])))
-    raw=np.array([50.,-70.,80.])
-    m=ResponseDC(c.booked,.8,30.,180.,1.)
-    w=np.array([3.,-2.])
-    d=m.reviewed(raw+X@w)
-    selected=choose_library_schedules(items,libraries,d)
-    S,_=room_matrix(items,selected,c.n)
-    obj=DCObjective(c.booked,X,raw,m,mode="VF",actual=c.actual,
-                    components=1,rooms=S,lam=0.)
-    touch=library_value(items,libraries,d,c.actual,0.,w)
-    assert obj.value(w)==pytest.approx(touch,abs=1e-8)
-    rng=np.random.default_rng(12)
-    for _ in range(30):
-        trial=rng.uniform(-50,50,size=2)
-        future=m.reviewed(raw+X@trial)
-        assert library_value(items,libraries,future,c.actual,0.,trial) <= (
-               obj.value(trial)+1e-7)
-
-
 @pytest.mark.parametrize("backend",["scipy","gurobi"])
 def test_case_pdca_exact_objective_descent(backend):
     if backend=="gurobi":
@@ -121,9 +35,9 @@ def test_case_pdca_exact_objective_descent(backend):
     b=np.array([120.,100.,40.,15.])
     a=np.array([107.,111.,45.,12.])
     X=np.array([[1.,0.],[1.,1.],[1.,-1.],[1.,2.]])
-    m=ResponseDC(b,.8,30.,180.,1.)
-    obj=DCObjective(b,X,np.zeros(len(b)),m,mode="CASE",
-                    actual=a,components=1,lam=.001,
+    m=ResponseDC(b,.8,30.)
+    obj=DCObjective(b,X,np.zeros(len(b)),m,mode="POST",
+                    actual=a,weeks=1,lam=.001,
                     penalize=np.array([0.,1.]))
     start=np.zeros(2)
     out=pdca(obj,start,radius=50.,outer=4,max_cuts=35,backend=backend)
@@ -132,67 +46,9 @@ def test_case_pdca_exact_objective_descent(backend):
                for row in out["iterations"])
 
 
-@pytest.mark.parametrize("backend",["scipy","gurobi"])
-def test_library_mm_trains_and_keeps_feasible_timeout_incumbent(tmp_path,backend):
-    if backend=="gurobi":
-        gp=pytest.importorskip("gurobipy")
-        try:
-            mm=gp.Model();mm.Params.OutputFlag=0
-            v=mm.addVar(lb=0,ub=1);mm.setObjective(v*v)
-            mm.optimize();mm.dispose()
-        except gp.GurobiError:
-            pytest.skip("No Gurobi license")
-    week=toy_week()
-    items=[("toy",week,np.arange(week.n))]
-    m=ResponseDC(week.booked,.8,30.,180.,1.)
-    calls=[]
-    def oracle(items,d,k):
-        calls.append(k)
-        return {"toy":dict(assignment=[0,0,0],bound=0.,
-                           complete=False,status="TIME_LIMIT")}
-    results=mm_vf(items,week.booked,
-            np.array([[1.,1.],[1.,.5],[1.,-1.]]),
-            m,week.actual,start=np.array([12.,0.]),
-            root=tmp_path,lam=.001,
-            initial_libraries=None,
-            iterations=2,pdca_steps=3,max_cuts=25,
-            backend=backend,solve_plans=oracle)
-    assert calls
-    for r in results["history"]:
-        if r["accepted"]:
-            assert r["guaranteed_exact_vf_decrease_lower_bound"]>0.
-    assert results["policy_spec"]=="decision_aware_direct_zero_turnover_v1"
-
-
-def test_runner_help_imports_without_training():
-    import subprocess,sys
-    from pathlib import Path
-    entry=Path(__file__).resolve().parents[1]/"pilot"/"policy_runner.py"
-    out=subprocess.run([sys.executable,"-m","pilot.policy_runner","--help"],cwd=entry.parents[1],
-                       capture_output=True,text=True,timeout=25)
-    assert out.returncode==0,out.stderr
-    assert "evaluate" in out.stdout and "structural" in out.stdout
-    assert "--scenario" not in out.stdout
-
-
-def test_case_lad_and_penalty_rules_on_small_instance():
-    from pilot.policy_training import lad_start,train_lambda
-    X=np.array([[1.,-2.],[1.,-1.],[1.,0.],[1.,1.],[1.,2.]])
-    actual_error=4.+2.*X[:,1]
-    w,diag=lad_start(X,actual_error,lam=0.,components=1,box=30.)
-    assert diag["success"]
-    assert np.max(abs(X@w-actual_error))<1e-5
-    h=np.column_stack([np.ones(10),np.linspace(-2,2,10),
-                       np.zeros(10)])
-    # Decision-aware has an intercept; lambda excludes column zero.
-    a=train_lambda(h,2,intercept=False)
-    b=train_lambda(h,2,intercept=True)
-    assert a>0 and b>0 and a!=pytest.approx(b)
-
-
 def test_case_is_exactly_vf_at_zero_increment_for_all_cases():
     b=np.array([1.,2.,15.,50.,120.])
-    c=ResponseDC(b,.8,30.,180.,1.)
+    c=ResponseDC(b,.8,30.)
     base=np.array([-180.,-40.,35.,85.,30.])
     H=np.random.default_rng(19).normal(size=(5,5))
     zero=np.zeros(5)
@@ -200,7 +56,6 @@ def test_case_is_exactly_vf_at_zero_increment_for_all_cases():
     c.verify(base)
     assert np.allclose(
         b+response(c.display(base)),c.reviewed(base),atol=1e-8)
-
 
 
 def test_exact_case_qp_matches_convex_majorizer_when_licensed():
@@ -223,9 +78,9 @@ def test_exact_case_qp_matches_convex_majorizer_when_licensed():
     base=np.linspace(-160.,160.,n)
     actual=b+rng.uniform(-30.,30.,n)
     actual=np.maximum(1.,actual)
-    response_map=ResponseDC(b,.8,30.,180.,1.)
-    obj=DCObjective(b,X,base,response_map,mode="CASE",
-                    actual=actual,components=4,lam=.02,
+    response_map=ResponseDC(b,.8,30.)
+    obj=DCObjective(b,X,base,response_map,mode="POST",
+                    actual=actual,weeks=4,lam=.02,
                     penalize=np.r_[0.,np.ones(p-1)])
     center=np.array([2.,-3.,4.,1.,-2.])
     gradient=obj.parts(center)[3]
@@ -266,7 +121,6 @@ def test_vf_cut_cap_does_not_stop_accepted_progress(monkeypatch):
     assert ans["objective"]<1.
 
 
-
 def test_case_exact_qp_improves_with_70_shared_features():
     """Regression for high-dimensional CASE failing at the first bundle cut cap."""
     gp=pytest.importorskip("gurobipy")
@@ -285,9 +139,9 @@ def test_case_exact_qp_improves_with_70_shared_features():
     X[:,0]=1.
     booked=np.full(n,150.)
     actual=booked+np.where(X[:,1]+.7*X[:,2]>0.,18.,-15.)
-    response_map=ResponseDC(booked,.8,30.,180.,1.)
-    obj=DCObjective(booked,X,np.zeros(n),response_map,mode="CASE",
-                    actual=actual,components=12,lam=.002,
+    response_map=ResponseDC(booked,.8,30.)
+    obj=DCObjective(booked,X,np.zeros(n),response_map,mode="POST",
+                    actual=actual,weeks=12,lam=.002,
                     penalize=np.r_[0.,np.ones(p-1)])
     start=np.zeros(p)
     try:
@@ -303,30 +157,6 @@ def test_case_exact_qp_improves_with_70_shared_features():
     assert any(r["accepted"] for r in result["iterations"])
 
 
-
-def test_decision_aware_uses_all_coefficients_and_unpenalized_intercept():
-    week=toy_week()
-    items=[("toy",week,np.arange(week.n))]
-    m=ResponseDC(week.booked,.8,30.,180.,1.)
-    X=np.column_stack([np.ones(week.n),np.array([-1.,0.,1.]),
-                       np.array([.5,-1.,2.])])
-    w=np.array([5.,2.,-3.])
-    from surgery.learning import planned_cost_fast
-    d=m.reviewed(X@w)
-    library={"toy":[[0,0,0],[0,1,1]]}
-    z=min(library["toy"],key=lambda z:planned_cost_fast(week,z,d))
-    rooms,_=room_matrix(items,{"toy":z},week.n)
-    pen=np.array([0.,1.,1.])
-    obj=DCObjective(week.booked,X,np.zeros(week.n),m,mode="VF",
-                    actual=week.actual,components=1,rooms=rooms,
-                    lam=.07,penalize=pen)
-    expected=library_value(items,{"toy":[z]},d,week.actual,.07,w,pen)
-    assert obj.value(w)==pytest.approx(expected,abs=1e-7)
-    assert obj.value(w)!=pytest.approx(obj.value(w+np.array([0.,0.,2.])))
-    assert library_value(items,{"toy":[z]},d,week.actual,.07,
-                         np.array([90.,2.,-3.]),pen)==pytest.approx(expected)
-
-
 def test_vf_exact_epigraph_qp_matches_dc_on_joint_features():
     gp=pytest.importorskip("gurobipy")
     try:
@@ -340,10 +170,10 @@ def test_vf_exact_epigraph_qp_matches_dc_on_joint_features():
     items=[("toy",week,np.arange(week.n))]
     X=np.column_stack([np.ones(week.n),np.array([-1.,0.,1.]),
                        np.array([.2,-1.,1.])])
-    m=ResponseDC(week.booked,.8,30.,180.,1.)
+    m=ResponseDC(week.booked,.8,30.)
     rooms,_=room_matrix(items,{"toy":[0,1,1]},week.n)
     obj=DCObjective(week.booked,X,np.zeros(week.n),m,mode="VF",
-                    actual=week.actual,components=1,rooms=rooms,
+                    actual=week.actual,weeks=1,rooms=rooms,
                     lam=.01,penalize=np.array([0.,1.,1.]))
     center=np.array([2.,-1.,1.])
     grad=obj.parts(center)[3]
@@ -374,38 +204,129 @@ def test_fast_planned_cost_matches_current_weekly_evaluate_exactly():
 def test_pdca_progress_jsonl_persists_iteration_diagnostics(tmp_path,capsys):
     b=np.array([120.,100.,40.,15.])
     X=np.array([[1.,0.],[1.,1.],[1.,-1.],[1.,2.]])
-    m=ResponseDC(b,.8,30.,180.,1.)
-    obj=DCObjective(b,X,np.zeros(len(b)),m,mode="CASE",
+    m=ResponseDC(b,.8,30.)
+    obj=DCObjective(b,X,np.zeros(len(b)),m,mode="POST",
                     actual=np.array([107.,111.,45.,12.]),
-                    components=1,lam=.001,penalize=np.array([0.,1.]))
+                    weeks=1,lam=.001,penalize=np.array([0.,1.]))
     file=tmp_path/"case_progress.jsonl"
     ans=pdca(obj,np.zeros(2),radius=50.,outer=3,
              max_cuts=35,backend="scipy",
-             progress_label="CASE",progress_path=file)
+             progress_label="POST",progress_path=file)
     import json
     lines=[json.loads(row) for row in file.read_text().splitlines()]
     assert len(lines)==len(ans["iterations"])
     assert all("elapsed_seconds" in row and "weights" in row
                and "inner_status" in row for row in lines)
-    assert "CASE pDCA" in capsys.readouterr().out
+    assert "POST pDCA" in capsys.readouterr().out
+
+def test_positive_casewise_bounds_and_response_endpoints():
+    b = np.array([1., 2., 8., 20., 40., 100.])
+    for alpha in (.3, .5, .8, 1.):
+        m = ResponseDC(b, alpha, 30.)
+        for score in np.linspace(-200, 200, 201):
+            raw = np.full(len(b), score)
+            m.verify(raw)
+            assert np.all(b+m.display(raw) >= 1.)
+            assert np.all(m.reviewed(raw) >= 1.)
+            np.testing.assert_allclose(b+response(m.display(raw),alpha,30),m.reviewed(raw))
+    display = accuracy_display(b,np.array([-200.,-50.,-30.,60.,100.,200.]))
+    assert display[-1] == 200.
+    assert np.all(b+display>=1)
+    np.testing.assert_allclose(response(display,0,30),0)
+    np.testing.assert_allclose(response(display,1,30),np.clip(display,-30,30))
+    assert np.all(b+response(display,.8,30,2)>=1)
 
 
-def test_case_csv_writer_has_all_raw_display_reviewed_and_features(tmp_path):
-    from pilot.policy_training import save_case_table
-    import csv
-    b=np.array([10.,100.])
-    X=np.ones((2,6))
-    m=ResponseDC(b,.8,30.,180.,1.)
-    data=dict(case_id=np.array([101,102]),booked=b,
-              actual=np.array([12.,90.]))
-    out=tmp_path/"train.csv"
-    save_case_table(out,data,np.array([18.,-160.]),
-                    np.array([35.,-90.]),X,m)
-    with out.open(newline="") as handle:
-        records=list(csv.DictReader(handle))
-    assert len(records)==2
-    assert "initial_display" in records[0]
-    assert "decision_reviewed" in records[0]
-    assert sum(k.startswith("feature_") for k in records[0])==6
-    assert float(records[1]["initial_reviewed"]) == pytest.approx(
-        m.reviewed(np.array([18.,-160.]))[1])
+@pytest.mark.parametrize("mode",["POST","VF"])
+def test_normalized_dc_and_accuracy_penalties_match_direct_loss(mode):
+    b = np.array([2.,40.,120.,100.,9.])
+    y = np.array([3.,66.,105.,130.,12.])
+    X = np.array([[1.,-1.],[1.,1.],[1.,0.],[1.,2.],[1.,-.5]])
+    mapping = ResponseDC(b,.8,30.)
+    S = sparse.csr_matrix([[1,1,0,0,0],[0,0,1,1,1],[0,0,0,0,0]])
+    objective = DCObjective(b,X,np.zeros(len(b)),mapping,mode=mode,
+        actual=y,weeks=3,rooms=S,lam=.003,accuracy_mu=.5)
+    rng = np.random.default_rng(74)
+    for w in rng.uniform(-100,100,(50,2)):
+        d = mapping.reviewed(X@w)
+        error = y-d
+        core = (np.abs(error).sum() if mode=="POST" else
+                np.maximum(error,0).sum()+np.maximum(S@d-480,0).sum())
+        direct = core/3 + .003*abs(w[1]) + .5*np.abs(y-b-mapping.display(X@w)).sum()/3
+        assert objective.value(w)==pytest.approx(direct,abs=1e-8)
+        if mode=="VF":
+            planned = C_OVER*np.maximum(S@d-480,0).sum()+C_UNDER*np.maximum(480-S@d,0).sum()
+            original = planned+C_OVER*np.maximum(error,0).sum()+C_UNDER*np.maximum(-error,0).sum()
+            constant = C_UNDER*(3*480-y.sum())
+            assert (original-constant)/KAPPA==pytest.approx(core,abs=1e-8)
+
+
+def test_perfect_advice_respects_asymmetric_positive_interval():
+    b = np.array([5., 20., 100., 100.])
+    y = np.array([1., 2., 80., 300.])
+    alpha,h = .5,60.
+    shown = perfect_display(b,y,alpha,h)
+    d = b+response(shown,alpha,h)
+    np.testing.assert_allclose(d,[3.,10.5,80.,130.])
+    assert np.all(b+shown>=1.)
+    grid=np.linspace(-h,h,2001)
+    for i in range(len(b)):
+        admissible=grid[grid>=1-b[i]]
+        alternatives=b[i]+alpha*admissible
+        assert abs(y[i]-d[i]) <= min(abs(y[i]-alternatives))+1e-9
+
+
+def test_lad_is_behavior_blind():
+    from pilot.policy_training import lad_start
+    X = np.column_stack([np.ones(5),np.arange(-2.,3.)])
+    error = 40.+2.*X[:,1]
+    w, status = lad_start(X,error,lam=0.,weeks=1,box=100.)
+    assert status["success"]
+    np.testing.assert_allclose(X@w,error,atol=1e-7)
+    shown=accuracy_display(np.full(5,100.),X@w)
+    assert np.all(shown>30.)
+    assert np.all(response(shown,.5,30)<.5*shown)
+
+
+def test_cost_ratio_invariance_and_surrogate_decomposition():
+    from surgery.weekly_planner import loads, evaluate
+    from itertools import product
+    c=toy_week()
+    rng=np.random.default_rng(22)
+    for _ in range(15):
+        d=rng.uniform(1.,500.,c.n)
+        rankings=[]
+        for z in product((0,1),repeat=c.n):
+            planned=loads(c,z,d)
+            actual=loads(c,z,c.actual)
+            overtime=np.maximum(planned-480,0).sum()
+            idle=np.maximum(480-planned,0).sum()
+            rankings.append((overtime,idle+1.5*overtime,idle+1.75*overtime))
+            error=c.actual-d
+            E=np.bincount(z,weights=error,minlength=c.k)
+            U=np.maximum(error,0).sum()
+            Q=np.maximum(E,0).sum()
+            realized=np.maximum(actual-480,0).sum()
+            bound=evaluate(c,z,d)["cost"]+C_OVER*U+C_UNDER*np.maximum(-error,0).sum()
+            assert bound-evaluate(c,z,c.actual)["cost"]==pytest.approx(
+                KAPPA*(U-Q+overtime+Q-realized),abs=1e-7)
+        values=np.array(rankings)
+        assert np.allclose(values[:,1]-values[:,0]*2.5,values[0,1]-values[0,0]*2.5)
+        assert np.allclose(values[:,2]-values[:,0]*2.75,values[0,2]-values[0,0]*2.75)
+
+
+def test_mm_does_not_accept_uncertified_improvement(tmp_path, monkeypatch):
+    from surgery import learning as nl
+    from surgery.weekly_planner import evaluate
+    c=toy_week()
+    X=np.ones((c.n,1))
+    mapping=ResponseDC(c.booked,.8,30.)
+    monkeypatch.setattr(nl,"pdca",lambda *a,**k:
+        dict(weights=[20.],status="FAKE",iterations=[]))
+    def oracle(items,d,k):
+        return {"toy":dict(assignment=[0,0,0],bound=0.,complete=False)}
+    state=mm_vf([("toy",c,np.arange(c.n))],c.booked,X,mapping,c.actual,
+        start=np.zeros(1),root=tmp_path,lam=0.,iterations=1,solve_plans=oracle)
+    expected=evaluate(c,[0,0,0],c.booked)["cost"]/KAPPA
+    assert state["history"][0]["certified_planner_gap"]==pytest.approx(expected)
+    assert not state["history"][0]["accepted"]

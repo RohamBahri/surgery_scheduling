@@ -1,11 +1,10 @@
-"""Publication summaries: pooled descriptive data and all-method intervals."""
+"""Descriptive tables and paired performance comparisons."""
 import numpy as np
 import pandas as pd
 import pytest
-
-from analysis.report import descriptive_statistics
-from pilot.experiment import METHODS, scenario_id, summarize
-
+from analysis.report import descriptive_statistics, booking_error_table, summarize, ADDITIVE, check_coverage
+from analysis.inference import paired_analysis
+from pilot.experiment import METHODS
 
 def test_descriptives_pool_training_and_evaluation(tmp_path):
     cases = pd.DataFrame({
@@ -31,27 +30,29 @@ def test_descriptives_pool_training_and_evaluation(tmp_path):
     assert "split" not in summary.columns
     assert (tables / "cohort_by_site_and_period.csv").exists()
 
+def test_booking_error_thresholds():
+    cases=pd.DataFrame(dict(booked=[20.,100.],actual=[35.,130.]))
+    table=booking_error_table(cases)
+    assert table.threshold_minutes.tolist()==[10,20,30,60,90]
+    assert table.share_error_gt_minutes.tolist()==[1.,.5,0.,0.,0.]
+    assert table.share_error_gt_percent.tolist()==[1.,1.,.5,.5,0.]
 
-def test_all_method_intervals_and_gap_closed():
-    scenario = ("saturating", .5, 30.)
-    sid = scenario_id(*scenario)
-    costs = dict(zip(METHODS, (10., 9., 8., 7., 6., 5.)))
-    rows = []
-    for week in ("2013-01-07", "2013-01-14", "2013-01-21"):
-        for method in METHODS:
-            rows.append(dict(scenario=sid, component=week, method=method,
-                             complete=True, cases=2, week=week,
-                             cost=costs[method], planned_cost=costs[method],
-                             asymmetric_error=0., loss_bound=costs[method],
-                             idle=0., overtime=0., mae=0., displayed_mae=0.))
-    results, intervals, weekly, weeks = summarize(
-        rows, [scenario], {sid: dict(
-            fraction_booking_errors_unreachable=.2,
-            perfect_advice_minimum_mae_per_case=2.)})
-    assert len(weeks) == 3
-    assert len(intervals[sid]) == 9  # five vs Booked, four extra Decision-aware contrasts
-    assert results[0]["PERFECT_ADVICE_gap_closed_fraction"] == pytest.approx(.8)
-    assert results[0]["HINDSIGHT_gap_closed_fraction"] == pytest.approx(1.)
-    interval = intervals[sid]["ACCURACY_TRAINED_minus_BOOKED"]
-    assert interval["mean_weekly_difference"] == pytest.approx(-1.)
-    assert interval["confidence_95"] == pytest.approx([-1., -1.])
+def test_paired_weekly_summaries(tmp_path):
+    rows=[]
+    for week in ("2013-01-07","2013-01-14","2013-01-21"):
+        for method,overtime in zip(METHODS,(10.,9.,8.,7.,6.,5.)):
+            row={key:0. for key in ADDITIVE}
+            row.update(scenario="a0.5_h30",alpha=.5,h=30,stress="nominal",
+                actual_alpha=.5,actual_h=30,component=week,method=method,
+                complete=True,cases=2,week=week,overtime=overtime,mae=2.)
+            rows.append(row)
+    components=pd.DataFrame(rows)
+    check_coverage(components)
+    weekly,summary=summarize(components)
+    assert summary.loc[summary.method=="DECISION_AWARE","gap_closed_fraction"].iloc[0]==pytest.approx(.6)
+    paired_analysis(weekly,tmp_path,bootstrap=True)
+    intervals=pd.read_csv(tmp_path/"conditional_bootstrap.csv")
+    result=intervals[(intervals.contrast=="DECISION_AWARE minus BOOKED")&(intervals.block_length==1)]
+    assert result.low.iloc[0]==result.high.iloc[0]==-3.
+    with pytest.raises(ValueError,match="coverage"):
+        check_coverage(components.iloc[:-1])
