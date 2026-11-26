@@ -44,7 +44,7 @@ def _plan_job(job):
     room_loads=loads(c,assignment,d)
     return key,dict(assignment=assignment,cost=float(cost),
                     bound=float(bound),complete=bool(result.complete),
-                    status=str(result.status),
+                    status=str(result.status), seconds=float(result.seconds),
                     primary_status=str(getattr(result,"primary_status","")),
                     balance_complete=bool(getattr(result,"balance_complete",False)),
                     balance_objective=getattr(result,"balance_objective",None),

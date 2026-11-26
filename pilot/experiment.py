@@ -1,517 +1,359 @@
-"""Single-dataset retrospective experiment: train, evaluate, and export components.
-
-All scheduling policies use the same room roster, cost objective, response
-assumptions, and deployment tie rule. Paper-facing method names are defined
-here; internal mathematical implementations can retain short labels.
-"""
+"""Train and evaluate the three recommendation policies on the UHN cohort."""
 from __future__ import annotations
 
 import argparse
-import csv
-import hashlib
-import itertools
 import json
 import pickle
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from pilot import policy_training as training
-from pilot import policy_runner
-from surgery.learning import DCObjective, ResponseDC, pdca
-from surgery.weekly_planner import evaluate, loads, OVERTIME
+from pilot.policy_runner import DEFAULT_CONTEXT, configure_model
+from surgery.learning import (DCObjective, ResponseDC, accuracy_display,
+                              perfect_display, response, pdca, mm_vf)
+from surgery.costs import C_OVER, C_UNDER, KAPPA
+from surgery.weekly_planner import CAPACITY, evaluate, loads
+
+METHODS = ("BOOKED", "ACCURACY_TRAINED", "RESPONSE_AWARE", "DECISION_AWARE",
+           "PERFECT_ADVICE", "HINDSIGHT")
+METHOD_NAMES = dict(zip(METHODS, ("Booked", "Accuracy-trained", "Response-aware",
+                                 "Decision-aware", "Perfect advice", "Hindsight")))
+LEARNED = METHODS[1:4]
+DEFAULT_SCENARIOS = [(0.3, 15), (0.5, 20), (0.5, 30), (0.5, 60), (0.5, 90),
+                     (0.8, 20), (0.8, 30), (0.8, 45), (0.8, 60), (0.8, 90)]
+TUNING_SCENARIO = (.8, 60.)
+save = training.save
 
 
-METHODS = (
-    "BOOKED", "ACCURACY_TRAINED", "RESPONSE_AWARE",
-    "DECISION_AWARE", "PERFECT_ADVICE", "HINDSIGHT",
-)
-METHOD_NAMES = {
-    "BOOKED": "Booked",
-    "ACCURACY_TRAINED": "Accuracy-trained",
-    "RESPONSE_AWARE": "Response-aware",
-    "DECISION_AWARE": "Decision-aware",
-    "PERFECT_ADVICE": "Perfect advice",
-    "HINDSIGHT": "Hindsight",
-}
-DEFAULT_SCENARIOS = [(alpha, h) for alpha in (0.5, 0.8)
-                     for h in (20., 30., 60.)] + [(0.3, 15.), (0.8, 90.)]
-
-
-def save(path, obj):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(obj, indent=2, sort_keys=True, allow_nan=False))
-    temp.replace(path)
-
-
-def scenario_id(link, alpha, h):
-    def token(number):
-        return format(float(number), ".8g").replace(".", "p")
-    return f"{link}_a{token(alpha)}_h{token(h)}"
+def scenario_id(alpha, h):
+    return f"a{alpha:g}_h{h:g}"
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("all", "train", "evaluate", "cross-evaluate"),
-                        default="all")
-    parser.add_argument("--context", type=Path, default=policy_runner.DEFAULT_CONTEXT)
-    parser.add_argument("--out", type=Path, default=Path("artifacts/paper_experiment"))
-    parser.add_argument("--scenarios", nargs="*", default=None,
-                        help="Optional alpha:h pairs (e.g. 0.5:30). Defaults to 8 prespecified scenarios.")
-    parser.add_argument("--cores", type=int, default=15)
-    parser.add_argument("--plan-seconds", type=float, default=300.)
-    parser.add_argument("--retry-seconds", type=float, default=900.)
-    parser.add_argument("--case-steps", type=int, default=200)
-    parser.add_argument("--vf-outers", type=int, default=30)
-    parser.add_argument("--vf-pdca-steps", type=int, default=50)
-    parser.add_argument("--cuts", type=int, default=80)
-    parser.add_argument("--radius", type=float, default=100.)
-    parser.add_argument("--accuracy-budget", type=float, default=.05)
-    parser.add_argument("--lambda-decision", type=float, default=.1)
-    parser.add_argument("--lambda-response", type=float, default=.1)
-    parser.add_argument("--mu-candidates", type=float, nargs="+",
-                        default=[2., 4., 8.])
-    parser.add_argument("--tuning", type=Path, default=None,
-                        help="Training-only selected_hyperparameters.json from pilot.tune")
-    args = parser.parse_args(argv)
-    if args.tuning is not None:
-        selected = json.loads(args.tuning.read_text())
-        args.lambda_decision = float(selected["lambda_decision"])
-        args.lambda_response = float(selected["lambda_response"])
-    if not args.context.is_file():
-        parser.error(f"Study context missing: {args.context}; run python -m pilot.prepare_data")
-    if args.cores < 1 or args.plan_seconds <= 0 or args.retry_seconds < args.plan_seconds:
-        parser.error("Invalid planning time or worker count")
-    if min(args.case_steps, args.vf_outers, args.vf_pdca_steps, args.cuts) < 1:
-        parser.error("Training iteration limits must be positive")
-    if min(args.radius, args.accuracy_budget + 1, args.lambda_decision + 1,
-           args.lambda_response + 1) <= 0 or not all(np.isfinite(x) for x in (
-               args.radius, args.accuracy_budget, args.lambda_decision, args.lambda_response)):
-        parser.error("Invalid training settings")
-    if any(not np.isfinite(mu) or mu < 0 for mu in args.mu_candidates):
-        parser.error("Accuracy penalties must be finite and nonnegative")
-    pairs = DEFAULT_SCENARIOS if args.scenarios is None else [
-        tuple(float(v) for v in entry.split(":")) for entry in args.scenarios]
-    if not pairs or any(len(pair) != 2 or not 0 < pair[0] < 1 or pair[1] <= 0
-                        for pair in pairs):
-        parser.error("Scenarios must be alpha:h with 0<alpha<1 and h>0")
-    args.scenarios = [("saturating", alpha, h) for alpha, h in dict.fromkeys(pairs)]
-    args.mu_candidates = sorted(set(args.mu_candidates))
-    args.context = args.context.resolve()
-    args.out = args.out.resolve()
-    return args
-
-
-def contract(args):
-    return {
-        "schema": "paper_experiment_v2",
-        "context_sha256": hashlib.sha256(args.context.read_bytes()).hexdigest(),
-        "methods": list(METHODS),
-        "scenarios": [dict(link=link, alpha=alpha, h=h)
-                      for link, alpha, h in args.scenarios],
-        "cores": args.cores, "plan_seconds": args.plan_seconds,
-        "retry_seconds": args.retry_seconds, "case_steps": args.case_steps,
-        "vf_outers": args.vf_outers, "vf_pdca_steps": args.vf_pdca_steps,
-        "cuts": args.cuts, "radius": args.radius,
-        "accuracy_budget": args.accuracy_budget,
-        "lambda_decision": args.lambda_decision,
-        "lambda_response": args.lambda_response,
-        "mu_candidates": args.mu_candidates,
-        "tuning_file_sha256": (hashlib.sha256(args.tuning.read_bytes()).hexdigest()
-                               if args.tuning is not None else None),
-        "turnover": 0, "deploy_tie": "hash_only",
-    }
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--stage", choices=["all", "cv", "train", "evaluate", "stress"], default="all")
+    p.add_argument("--context", type=Path, default=DEFAULT_CONTEXT)
+    p.add_argument("--out", type=Path, default=Path("artifacts/paper_v2"))
+    p.add_argument("--cores", type=int, default=15)
+    p.add_argument("--plan-seconds", type=float, default=300)
+    p.add_argument("--retry-seconds", type=float, default=900)
+    p.add_argument("--case-steps", type=int, default=200)
+    p.add_argument("--vf-outers", type=int, default=30)
+    p.add_argument("--vf-pdca-steps", type=int, default=50)
+    p.add_argument("--cv-outers", type=int, default=6)
+    p.add_argument("--cv-pdca-steps", type=int, default=20)
+    p.add_argument("--radius", type=float, default=100.)
+    p.add_argument("--lambdas", nargs="+", type=float, default=[0., .1, .3, 1., 3., 10.])
+    p.add_argument("--mus", nargs="+", type=float, default=[0., .125, .5, 2., 8.])
+    p.add_argument("--scenarios", nargs="+", help="Optional alpha:h pairs for a development run")
+    a = p.parse_args(argv)
+    a.scenarios = (DEFAULT_SCENARIOS if a.scenarios is None else
+                   [tuple(map(float, s.split(":"))) for s in a.scenarios])
+    if (any(len(s) != 2 or not 0 < s[0] < 1 or s[1] <= 0 for s in a.scenarios)
+            or len(set(a.scenarios)) != len(a.scenarios)
+            or any(v < 0 or not np.isfinite(v) for v in a.lambdas + a.mus)
+            or min(a.cores, a.case_steps, a.vf_outers, a.vf_pdca_steps,
+                   a.cv_outers, a.cv_pdca_steps, a.radius, a.plan_seconds) <= 0
+            or a.retry_seconds < a.plan_seconds):
+        p.error("Invalid experimental configuration")
+    return a
 
 
 def prepare_output(args):
-    args.out.mkdir(parents=True, exist_ok=True)
+    spec = {k: v for k, v in vars(args).items() if k not in ("stage", "context", "out")}
+    spec["scenarios"] = [list(s) for s in args.scenarios]
+    spec.update(schema="paper_v2", context_sha256=training.sha(args.context.read_bytes()),
+                costs=[C_UNDER, C_OVER], tuning_scenario=list(TUNING_SCENARIO),
+                rho=1, normalization="week", minimum_display=1)
     path = args.out / "experiment_contract.json"
-    expected = contract(args)
-    if path.exists() and json.loads(path.read_text()) != expected:
-        raise ValueError("Experiment settings changed: use a fresh output directory")
-    save(path, expected)
-    if args.tuning is not None:
-        (args.out / "selected_hyperparameters.json").write_bytes(
-            args.tuning.read_bytes())
+    if path.exists() and json.loads(path.read_text()) != spec:
+        raise ValueError("Experiment settings changed; use a new output directory")
+    save(path, spec)
 
 
-def fit_initializer(context, args):
-    """Shared 77-feature LAD fit used ONLY as an optimizer initialization."""
-    path = args.out / "lad_initializer.json"
+def feature_matrices(ctx):
+    train, scaler, _ = training.five_features(ctx, ctx["train"], None, "train")
+    held, _, _ = training.five_features(ctx, ctx["eval"], None, "eval", scaler=scaler)
+    return (np.column_stack([ctx["fit"]["X"], train]),
+            np.column_stack([ctx["held"]["X"], held]))
+
+
+def week_count(items):
+    return len({str(c.monday) for _, c, _ in items})
+
+
+def fit_accuracy(ctx, X, lam, args, root):
+    path = root / "policy.json"
     if path.exists():
-        record = json.loads(path.read_text())
-        if record["context_sha256"] != contract(args)["context_sha256"]:
-            raise ValueError("Initializer belongs to another training dataset")
-        return np.asarray(record["weights"], float)
-    fit = context["fit"]
-    X = np.asarray(fit["X"], float)
-    residual = np.asarray(fit["actual"]) - np.asarray(fit["booked"])
-    penalty = training.train_lambda(X, len(context["train"]), intercept=True)
-    coefficients, status = training.lad_start(
-        X, residual, penalty, len(context["train"]), args.radius)
-    if coefficients is None:
-        raise RuntimeError(f"LAD initialization failed: {status}")
-    save(path, dict(weights=coefficients.tolist(),
-                    context_sha256=contract(args)["context_sha256"],
-                    optimization=status))
-    return coefficients
+        return np.asarray(json.loads(path.read_text())["weights"], float)
+    data = ctx["fit"]
+    w, status = training.lad_start(X, data["actual"]-data["booked"], lam,
+                                   week_count(ctx["train"]), args.radius)
+    if w is None:
+        raise RuntimeError(f"LAD failed: {status}")
+    save(path, dict(weights=w.tolist(), lam=lam, status=status,
+                    features=X.shape[1]))
+    return w
 
 
-def policy_args(args, scenario, mu, root, stage):
-    link, alpha, h = scenario
-    return [
-        "--stage", stage, "--context", str(args.context),
-        "--out", str(root), "--initial-weights", str(args.out / "lad_initializer.json"),
-        "--link", link, "--alpha", str(alpha), "--h", str(h),
-        "--cores", str(args.cores), "--plan-seconds", str(args.plan_seconds),
-        "--case-steps", str(args.case_steps), "--vf-outers", str(args.vf_outers),
-        "--vf-pdca-steps", str(args.vf_pdca_steps), "--cuts", str(args.cuts),
-        "--radius", str(args.radius), "--accuracy-mu", str(mu),
-        "--accuracy-budget", str(args.accuracy_budget),
-        "--lambda-vf", str(args.lambda_decision),
-        "--turnover", "0", "--train-tie", "primary", "--accuracy-gate", "off",
-    ]
-
-
-def root_for(args, scenario, mu):
-    return args.out / "scenarios" / scenario_id(*scenario) / (
-        "mu_" + format(mu, ".8g").replace(".", "p"))
-
-
-def train_decision_policy(args, scenario):
-    """Train candidates until the first feasible accuracy multiplier is found."""
-    scenario_dir = args.out / "scenarios" / scenario_id(*scenario)
-    selection = scenario_dir / "selected.json"
-    if selection.exists():
-        return json.loads(selection.read_text())
-    initial_reference = None
-    candidates = []
-    for mu in args.mu_candidates:
-        root = root_for(args, scenario, mu)
-        root.mkdir(parents=True, exist_ok=True)
-        if initial_reference is not None and not (root / "display_accuracy_reference.json").exists():
-            # Same scenario, features and accuracy reference for every mu.
-            import shutil
-            shutil.copyfile(initial_reference, root / "display_accuracy_reference.json")
-        policy_runner.main(policy_args(args, scenario, mu, root, "train"))
-        policy = json.loads((root / "selected_policy.json").read_text())
-        reference = root / "display_accuracy_reference.json"
-        initial_reference = reference
-        ratio = float(policy["accuracy_ratio"])
-        record = dict(mu=mu, accuracy_ratio=ratio,
-                      accuracy_met=ratio <= 1 + args.accuracy_budget + 1e-9,
-                      status=policy["decision_status"])
-        candidates.append(record)
-        if record["accuracy_met"]:
-            selected = dict(mu=mu, candidates=candidates, accuracy_met=True)
-            save(selection, selected)
-            return selected
-    selected = dict(mu=args.mu_candidates[-1], candidates=candidates, accuracy_met=False)
-    save(selection, selected)
-    return selected
-
-
-def load_decision_policy(args, scenario):
-    selected = json.loads((args.out / "scenarios" / scenario_id(*scenario) /
-                           "selected.json").read_text())
-    mu = selected["mu"]
-    root = root_for(args, scenario, mu)
-    check_args = policy_runner.parse_args(policy_args(args, scenario, mu, root, "evaluate"))
-    _, policy = policy_runner.verified_context(check_args)
-    return root, selected, policy
-
-
-def full_features(context, args, scenario, root, items, partition):
-    """The same 83 features for all learned comparators."""
-    case_features = np.asarray(context["fit" if partition == "train" else "held"]["X"])
-    scaling = json.loads((root / "features.json").read_text())
-    structural, _, _ = training.five_features(
-        context, items, None, partition,
-        scaler=(np.asarray(scaling["mean"]), np.asarray(scaling["std"])),
-        schema="structural")
-    return np.column_stack([case_features, structural])
-
-
-def fit_response_policy(context, args, scenario, root):
-    """Case-local asymmetric loss and displayed-accuracy safeguard; no planner training."""
-    path = args.out / "scenarios" / scenario_id(*scenario) / "response_aware.json"
+def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cv=False,
+               training_hindsight=None):
+    path = root / "policy.json"
     if path.exists():
-        return json.loads(path.read_text())
-    response = ResponseDC(context["fit"]["booked"], scenario[1], scenario[2],
-                          180., 1., link=scenario[0])
-    design = full_features(context, args, scenario, root, context["train"], "train")
-    reference = json.loads((root / "display_accuracy_reference.json").read_text())
-    fitted_reference = float(reference["accuracy_per_component"])
-    starting = np.asarray(reference["weights"], float)
-    candidates = []
-    for mu in args.mu_candidates:
-        objective = DCObjective(
-            context["fit"]["booked"], design,
-            np.zeros(len(design)), response, mode="CASE",
-            actual=context["fit"]["actual"], components=len(context["train"]),
-            lam=args.lambda_response,
-            penalize=np.r_[0., np.ones(design.shape[1]-1)],
-            accuracy_mu=mu)
-        result = pdca(objective, starting, radius=args.radius,
-                      outer=args.case_steps, backend="gurobi")
-        weights = np.asarray(result["weights"], float)
-        displayed = context["fit"]["booked"] + response.display(design @ weights)
-        ratio = float(np.abs(context["fit"]["actual"] - displayed).sum() /
-                      len(context["train"]) / fitted_reference)
-        record = dict(mu=mu, ratio=ratio, status=result["status"],
-                      weights=weights.tolist())
-        candidates.append({key: value for key, value in record.items() if key != "weights"})
-        if ratio <= 1 + args.accuracy_budget + 1e-9:
-            output = dict(**record, candidates=candidates, accuracy_met=True)
-            save(path, output)
-            return output
-        starting = weights
-    output = dict(**record, candidates=candidates, accuracy_met=False)
-    save(path, output)
-    return output
+        return np.asarray(json.loads(path.read_text())["weights"], float)
+    data = ctx["fit"]
+    b, actual = data["booked"], data["actual"]
+    mapping = ResponseDC(b, *scenario)
+    if method == "RESPONSE_AWARE":
+        objective = DCObjective(b, X, np.zeros_like(b), mapping, mode="POST",
+                                actual=actual, weeks=week_count(ctx["train"]),
+                                lam=lam, accuracy_mu=mu)
+        result = pdca(objective, start, radius=args.radius, outer=args.case_steps)
+        w = np.asarray(result["weights"], float)
+        save(root / "training.json", result)
+    elif method == "DECISION_AWARE":
+        cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
+        def oracle(items, durations, k):
+            return cache.solve(items, durations, f"{root.name}_mm{k}", tie=False)
+        result = mm_vf(ctx["train"], b, X, mapping, actual, start=start, root=root,
+                       lam=lam, accuracy_mu=mu, radius=args.radius,
+                       iterations=args.cv_outers if cv else args.vf_outers,
+                       pdca_steps=args.cv_pdca_steps if cv else args.vf_pdca_steps,
+                       solve_plans=oracle)
+        w = np.asarray(result["theta"], float)
+        if not cv:
+            reviewed = mapping.reviewed(X @ w)
+            plans = oracle(ctx["train"], reviewed, "final")
+            error = actual - reviewed
+            shown_error = actual - b - mapping.display(X @ w)
+            planned = sum(evaluate(c, plans[key]["assignment"], reviewed[rows])["overtime"]
+                          for key, c, rows in ctx["train"])
+            realized = sum(evaluate(c, plans[key]["assignment"], c.actual)["overtime"]
+                           for key, c, _ in ctx["train"])
+            gap = sum(max(0., plans[key]["cost"] - plans[key]["bound"])
+                      for key, _, _ in ctx["train"])
+            weeks = week_count(ctx["train"])
+            under = float(np.maximum(error, 0).sum())
+            final = dict(weights=w.tolist(), planned_overtime=planned,
+                         realized_overtime=realized, underestimation=under,
+                         overestimation=float(np.maximum(-error, 0).sum()),
+                         displayed_mae=float(np.abs(shown_error).mean()),
+                         post_review_mae=float(np.abs(error).mean()),
+                         lambda_penalty=float(lam*np.abs(w[1:]).sum()),
+                         mu_penalty=float(mu*np.abs(shown_error).sum()/weeks),
+                         certified_planner_gap=gap/(KAPPA*weeks),
+                         surrogate_upper_per_week=(planned+under)/weeks)
+            final["penalized_objective_upper"] = (final["surrogate_upper_per_week"]
+                + final["lambda_penalty"] + final["mu_penalty"])
+            result["final"] = final
+            if training_hindsight is not None:
+                for row in result["history"] + [final]:
+                    row["realized_regret"] = row["realized_overtime"] - training_hindsight
+                    row["regret_bound"] = (row["planned_overtime"]
+                                           + row["underestimation"] - training_hindsight)
+            save(root / "training.json", result)
+    else:
+        raise ValueError(method)
+    save(path, dict(weights=w.tolist(), lam=lam, mu=mu, status=result["status"],
+                    features=X.shape[1]))
+    return w
 
 
 def solve_with_retry(cache, items, durations, tag, args):
     plans = cache.solve(items, durations, tag, tie=True)
-    unresolved = [(key, comp, idx) for key, comp, idx in items if not plans[key]["complete"]]
+    unresolved = [(key, c, rows) for key, c, rows in items if not plans[key]["complete"]]
     if unresolved and args.retry_seconds > args.plan_seconds:
-        fallback = training.PlannerCache(args.out / "retry", args.cores, args.retry_seconds)
-        retried = fallback.solve(unresolved, durations, tag, tie=True)
-        for key, _, _ in unresolved:
-            if retried[key]["complete"]:
-                plans[key] = retried[key]
+        retry = training.PlannerCache(args.out, args.cores, args.retry_seconds)
+        plans.update(retry.solve(unresolved, durations, tag+"_retry", tie=True))
+    failed = [key for key, _, _ in items if not plans[key]["complete"]]
+    if failed:
+        raise RuntimeError(f"{tag}: {len(failed)} uncertified components; first={failed[:3]}")
     return plans
 
 
-def evaluate_scenario(context, args, scenario, shared, cache):
-    link, alpha, h = scenario
-    sid = scenario_id(*scenario)
-    root, selected, policy = load_decision_policy(args, scenario)
-    response = ResponseDC(context["held"]["booked"], alpha, h, 180., 1., link=link)
-    booked = np.asarray(context["held"]["booked"], float)
-    realized = np.asarray(context["held"]["actual"], float)
-    X = full_features(context, args, scenario, root, context["eval"], "eval")
-    accuracy_fit = json.loads((root / "display_accuracy_reference.json").read_text())
-    response_fit = json.loads((args.out / "scenarios" / sid /
-                               "response_aware.json").read_text())
-    scores = {
-        "ACCURACY_TRAINED": X @ np.asarray(accuracy_fit["weights"], float),
-        "RESPONSE_AWARE": X @ np.asarray(response_fit["weights"], float),
-        "DECISION_AWARE": X @ np.asarray(policy["decision_weights"], float),
-    }
-    displays = {method: response.display(score) for method, score in scores.items()}
-    displays["PERFECT_ADVICE"] = np.clip((realized - booked)/alpha, -h, h)
-    displays["BOOKED"] = np.zeros_like(booked)
-    displays["HINDSIGHT"] = realized - booked
-    durations = {
-        method: response.reviewed_from_display(display)
-        for method, display in displays.items() if method not in ("HINDSIGHT",)
-    }
-    durations["BOOKED"] = booked
-    durations["HINDSIGHT"] = realized
-    plans = dict(shared)
-    for method in ("ACCURACY_TRAINED", "RESPONSE_AWARE", "DECISION_AWARE",
-                   "PERFECT_ADVICE"):
-        plans[method] = solve_with_retry(
-            cache, context["eval"], durations[method], f"{sid}_{method}", args)
-    rows = []
-    for key, component, positions in context["eval"]:
-        for method in METHODS:
-            solved = plans[method][key]
-            assignment = solved["assignment"]
-            metrics = evaluate(component, assignment, component.actual)
-            planned = evaluate(component, assignment, durations[method][positions])
-            realized_loads = loads(component, assignment, component.actual)
-            duration_error = component.actual - durations[method][positions]
-            asymmetric_error = float(
-                (OVERTIME * np.maximum(duration_error, 0.)
-                 + np.maximum(-duration_error, 0.)).sum())
-            upper_bound = float(planned["cost"] + asymmetric_error)
-            if upper_bound + 1e-5 < metrics["cost"]:
-                raise AssertionError("Realized cost exceeds fixed-schedule error bound")
-            rows.append(dict(
-                scenario=sid, alpha=alpha, h=h, link=link,
-                method=method, method_name=METHOD_NAMES[method],
-                component=str(key), group=str(component.group),
-                week=str(component.monday), cases=int(component.n),
-                complete=bool(solved["complete"]), status=solved["status"],
-                cost=float(metrics["cost"]), planned_cost=float(planned["cost"]),
-                asymmetric_error=asymmetric_error, loss_bound=upper_bound,
-                idle=float(metrics["idle"]), overtime=float(metrics["overtime"]),
-                mae=float(np.abs(component.actual-durations[method][positions]).sum()),
-                displayed_mae=float(np.abs(component.actual -
-                    booked[positions]-displays[method][positions]).sum()),
-                max_realized_load=float(realized_loads.max()),
-                over_720_rooms=int((realized_loads > 720).sum())))
-    return rows, dict(
-        fraction_booking_errors_unreachable=float(
-            np.mean(np.abs(realized-booked)>alpha*h)),
-        perfect_advice_minimum_mae_per_case=float(
-            np.mean(np.maximum(np.abs(realized-booked)-alpha*h, 0.))),
-        decision_accuracy_ratio=float(policy["accuracy_ratio"]),
-                      decision_accuracy_met=bool(selected["accuracy_met"]),
-                      response_accuracy_ratio=float(response_fit["ratio"]),
-                      response_accuracy_met=bool(response_fit["accuracy_met"]),
-                      selected_mu_decision=float(selected["mu"]),
-                      selected_mu_response=float(response_fit["mu"]))
+def accuracy_weights(args):
+    return np.asarray(json.loads((args.out/"accuracy"/"policy.json").read_text())["weights"])
 
 
-def complete_week_keys(rows, scenario):
-    """Keep entire calendar weeks; never report a partial week as a week."""
-    grouped = defaultdict(lambda: defaultdict(dict))
-    for row in rows:
-        if row["scenario"] == scenario:
-            grouped[row["week"]][row["component"]][row["method"]] = row
-    complete = {}
-    for week, blocks in grouped.items():
-        if all(set(METHODS) == set(methods) and
-               all(methods[m]["complete"] for m in METHODS)
-               for methods in blocks.values()):
-            complete[week] = blocks
-    return complete
+def policy_root(args, scenario, method):
+    return args.out / "scenarios" / scenario_id(*scenario) / method
 
 
-def summarize(rows, scenarios, checks):
-    by_scenario = {scenario_id(*scenario): complete_week_keys(rows, scenario_id(*scenario))
-                   for scenario in scenarios}
-    common_weeks = set.intersection(*(set(weeks) for weeks in by_scenario.values()))
-    if not common_weeks:
-        raise ValueError("No complete certified calendar weeks across the grid")
-    rng = np.random.default_rng(20261103)
-    table, bootstraps, weekly_rows = [], {}, []
-    for scenario in scenarios:
-        sid = scenario_id(*scenario)
-        week_data = {}
-        for week in sorted(common_weeks):
-            policy_totals = {method: defaultdict(float) for method in METHODS}
-            for component in by_scenario[sid][week].values():
-                for method in METHODS:
-                    rec = component[method]
-                    for quantity in ("cost", "planned_cost", "asymmetric_error",
-                                     "loss_bound", "idle", "overtime", "mae",
-                                     "displayed_mae"):
-                        policy_totals[method][quantity] += rec[quantity]
-            week_data[week] = policy_totals
-            for method in METHODS:
-                weekly_rows.append(dict(scenario=sid, week=week, method=method,
-                    **{key: float(value) for key, value in policy_totals[method].items()}))
-        number_weeks = len(week_data)
-        values = {m: np.array([week_data[w][m]["cost"] for w in sorted(week_data)])
-                  for m in METHODS}
-        counts = sum(row["cases"] for row in rows if row["scenario"] == sid and
-                     row["method"] == "BOOKED" and row["week"] in common_weeks)
-        result = dict(scenario=sid, alpha=scenario[1], h=scenario[2],
-                      weeks=number_weeks, cases=counts, **checks[sid])
-        for method in METHODS:
-            for quantity in ("cost", "planned_cost", "asymmetric_error",
-                             "loss_bound", "idle", "overtime"):
-                result[f"{method}_{quantity}_per_week"] = float(np.mean([
-                    week_data[w][method][quantity] for w in week_data]))
-            result[f"{method}_mae_per_case"] = float(
-                sum(week_data[w][method]["mae"] for w in week_data)/counts)
-            result[f"{method}_displayed_mae_per_case"] = float(
-                sum(week_data[w][method]["displayed_mae"] for w in week_data)/counts)
-        denominator = values["BOOKED"].mean() - values["HINDSIGHT"].mean()
-        for method in METHODS:
-            result[f"{method}_gap_closed_fraction"] = (
-                float((values["BOOKED"].mean()-values[method].mean())/denominator)
-                if denominator > 1e-9 else None)
-        draws = rng.integers(0, number_weeks, size=(5000, number_weeks))
-        bootstraps[sid] = {}
-
-        def compare(left, right):
-            differences = values[left] - values[right]
-            bounds = np.quantile(differences[draws].mean(axis=1),
-                                 [.025, .975]).tolist()
-            return dict(mean_weekly_difference=float(differences.mean()),
-                        confidence_95=bounds,
-                        better_weeks=int((differences < 0).sum()),
-                        worse_weeks=int((differences > 0).sum()),
-                        weeks=number_weeks)
-
-        # One explicit sign convention for all intervals: left minus right.
-        for method in METHODS:
-            if method != "BOOKED":
-                bootstraps[sid][f"{method}_minus_BOOKED"] = compare(
-                    method, "BOOKED")
-        for method in ("ACCURACY_TRAINED", "RESPONSE_AWARE",
-                       "PERFECT_ADVICE", "HINDSIGHT"):
-            bootstraps[sid][f"DECISION_AWARE_minus_{method}"] = compare(
-                "DECISION_AWARE", method)
-        table.append(result)
-    return table, bootstraps, weekly_rows, sorted(common_weeks)
-
-
-def export_rows(path, rows):
-    if not rows:
-        return
-    with path.open("w", newline="") as output:
-        writer = csv.DictWriter(output, fieldnames=list(dict.fromkeys(
-            field for row in rows for field in row)))
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def evaluate_grid(context, args):
+def train_all(ctx, X, args, selected):
+    at = fit_accuracy(ctx, X, selected["ACCURACY_TRAINED"]["lam"], args, args.out/"accuracy")
     cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
-    booked = np.asarray(context["held"]["booked"], float)
-    realized = np.asarray(context["held"]["actual"], float)
-    shared = {
-        "BOOKED": solve_with_retry(cache, context["eval"], booked, "BOOKED", args),
-        "HINDSIGHT": solve_with_retry(cache, context["eval"], realized, "HINDSIGHT", args),
-    }
-    rows, checks = [], {}
+    actual = ctx["fit"]["actual"]
+    # Hindsight only needs a certified primary optimum, not a deployed tie.
+    plans = solve_with_retry(cache, ctx["train"], actual, "training_hindsight", args)
+    hindsight = sum(evaluate(c, plans[key]["assignment"], c.actual)["overtime"]
+                    for key, c, _ in ctx["train"])
     for scenario in args.scenarios:
-        sid = scenario_id(*scenario)
-        current, check = evaluate_scenario(context, args, scenario, shared, cache)
-        rows.extend(current)
-        checks[sid] = check
-    table, uncertainty, weekly_rows, weeks = summarize(rows, args.scenarios, checks)
-    export_rows(args.out / "component_results.csv", rows)
-    export_rows(args.out / "weekly_results.csv", weekly_rows)
-    export_rows(args.out / "main_results.csv", table)
-    save(args.out / "paired_bootstrap.json", uncertainty)
-    coverage = {}
-    for scenario in args.scenarios:
-        sid = scenario_id(*scenario)
-        subset = [row for row in rows if row["scenario"] == sid]
-        coverage[sid] = dict(
-            by_method={method: dict(
-                certified_components=sum(row["complete"] for row in subset
-                                         if row["method"] == method),
-                total_components=len(context["eval"]))
-                for method in METHODS},
-            complete_calendar_weeks=len(complete_week_keys(rows, sid)),
-            total_calendar_weeks=len({c.monday for _, c, _ in context["eval"]}),
-        )
-    save(args.out / "coverage.json", dict(
-        total_components=len(context["eval"]), common_complete_weeks=weeks,
-        total_calendar_weeks=len({c.monday for _, c, _ in context["eval"]}),
-        certified_by_scenario_and_method=coverage,
-        response_accuracy_safeguard=checks))
-    return table
+        for method in LEARNED[1:]:
+            hp = selected[method]
+            fit_policy(ctx, X, method, scenario, hp["lam"], hp["mu"], at, args,
+                       policy_root(args, scenario, method), training_hindsight=hindsight)
+
+
+def frozen_displays(ctx, X, args, scenario):
+    b, actual = ctx["held"]["booked"], ctx["held"]["actual"]
+    nominal = ResponseDC(b, *scenario)
+    scores = {"ACCURACY_TRAINED": X @ accuracy_weights(args)}
+    for method in LEARNED[1:]:
+        w = np.asarray(json.loads((policy_root(args, scenario, method)/
+                                    "policy.json").read_text())["weights"])
+        scores[method] = X @ w
+    displays = {method: nominal.display(scores[method]) for method in LEARNED[1:]}
+    displays["ACCURACY_TRAINED"] = accuracy_display(b, scores["ACCURACY_TRAINED"])
+    scores["PERFECT_ADVICE"] = (actual-b)/scenario[0]
+    displays["PERFECT_ADVICE"] = perfect_display(b, actual, *scenario)
+    scores["BOOKED"] = displays["BOOKED"] = np.zeros_like(b)
+    scores["HINDSIGHT"] = displays["HINDSIGHT"] = actual-b
+    return scores, displays
+
+
+def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cache,
+                    label="nominal", detailed=True):
+    alpha, h = actual_response
+    b, actual = ctx["held"]["booked"], ctx["held"]["actual"]
+    sid = scenario_id(*scenario)
+    items = ctx["eval"]
+    durations = {m: b+response(d, alpha, h) for m, d in displays.items()}
+    durations["HINDSIGHT"] = actual
+    plans = {m: solve_with_retry(cache, items, d, f"{sid}_{label}_{m}", args)
+             for m, d in durations.items()}
+    components, blocks, cases = [], [], []
+    frame = ctx.get("evaluation_frame")
+    for key, c, rows in items:
+        booked_z = np.asarray(plans["BOOKED"][key]["assignment"])
+        hindsight = evaluate(c, plans["HINDSIGHT"][key]["assignment"], c.actual)["overtime"]
+        for m, d in durations.items():
+            plan = plans[m][key]
+            z = np.asarray(plan["assignment"], int)
+            p = d[rows]
+            shown = b[rows] + displays[m][rows]
+            raw = scores[m][rows]
+            error = c.actual-p
+            block_error = np.bincount(z, weights=error, minlength=c.k)
+            abs_error = np.abs(error)
+            block_abs = np.bincount(z, weights=abs_error, minlength=c.k)
+            planned = evaluate(c, z, p)
+            realized = evaluate(c, z, c.actual)
+            planned_load = loads(c, z, p)
+            real_load = loads(c, z, c.actual)
+            under = float(np.maximum(error, 0.).sum())
+            over = float(np.maximum(-error, 0.).sum())
+            positive_blocks = float(np.maximum(block_error, 0.).sum())
+            cancellation = under-positive_blocks
+            slack = planned["overtime"]+positive_blocks-realized["overtime"]
+            bound = planned["cost"]+C_OVER*under+C_UNDER*over
+            if not np.isclose(bound-realized["cost"], KAPPA*(cancellation+slack), atol=1e-6):
+                raise AssertionError("Surrogate decomposition mismatch")
+            common = dict(scenario=sid, alpha=scenario[0], h=scenario[1], stress=label,
+                          actual_alpha=alpha, actual_h=h, method=m,
+                          component=key, group=c.group, week=str(c.monday))
+            size = np.abs(displays[m][rows])
+            adopted = np.abs(p-b[rows])
+            regime = np.where(size <= 1e-8, "no_advice",
+                      np.where(size <= h+1e-8, "acceptance",
+                      np.where(adopted <= 1e-8, "discard", "decay")))
+            if m == "HINDSIGHT":
+                regime[:] = "reference"
+            components.append(dict(**common, cases=c.n, blocks=c.k,
+                surgeons=len(c.surgeon_ids), capacity=c.k*CAPACITY,
+                booked_minutes=float(c.booked.sum()), reviewed_minutes=float(p.sum()),
+                realized_minutes=float(c.actual.sum()), cost=realized["cost"],
+                overtime=realized["overtime"], idle=realized["idle"],
+                planned_cost=planned["cost"], planned_overtime=planned["overtime"],
+                planned_idle=planned["idle"], mae=float(abs_error.sum()),
+                displayed_mae=float(np.abs(c.actual-shown).sum()),
+                bias=float((p-c.actual).sum()), displayed_bias=float((shown-c.actual).sum()),
+                underestimation=under, overestimation=over,
+                abs_block_error=float(np.abs(block_error).sum()),
+                cancellation=cancellation, slack_absorption=slack, loss_bound=bound,
+                loss_bound_lower=plan["bound"]+C_OVER*under+C_UNDER*over,
+                overtime_regret=realized["overtime"]-hindsight,
+                regret_bound=planned["overtime"]+under-hindsight,
+                moved_cases=int((z != booked_z).sum()),
+                shortened=int((p < c.booked-1e-8).sum()),
+                displayed_correction=float(displays[m][rows].sum()),
+                implemented_correction=float((p-c.booked).sum()),
+                accepted_cases=int((regime=="acceptance").sum()),
+                decay_cases=int((regime=="decay").sum()),
+                discarded_cases=int((regime=="discard").sum()),
+                complete=plan["complete"], solver_bound=plan["bound"], status=plan["status"],
+                solver_seconds=plan.get("seconds")))
+            if not detailed:
+                continue
+            booked_load = loads(c, z, c.booked)
+            for k, (day, room) in enumerate(c.slots):
+                blocks.append(dict(**common, block=k, weekday=day, room=room,
+                    capacity=CAPACITY, cases=int((z==k).sum()), booked_load=booked_load[k],
+                    planned_load=planned_load[k], realized_load=real_load[k],
+                    error=block_error[k], absolute_case_error=block_abs[k],
+                    planned_overtime=max(0., planned_load[k]-CAPACITY),
+                    planned_idle=max(0., CAPACITY-planned_load[k]),
+                    realized_overtime=max(0., real_load[k]-CAPACITY),
+                    realized_idle=max(0., CAPACITY-real_load[k])))
+            for i, pos in enumerate(rows):
+                lo = max(-scenario[1], 1.-b[pos])
+                bounded = m in ("RESPONSE_AWARE", "DECISION_AWARE", "PERFECT_ADVICE")
+                cases.append(dict(**common, case_id=int(c.case_ids[i]),
+                    surgeon=c.surgeon_ids[int(c.surgeon[i])],
+                    procedure=str(frame.iloc[pos].procedure) if frame is not None else "",
+                    booked=b[pos], actual=c.actual[i], raw_correction=raw[i],
+                    displayed_correction=displays[m][pos], displayed=shown[i],
+                    implemented_correction=p[i]-b[pos], reviewed=p[i],
+                    displayed_error=c.actual[i]-shown[i], post_review_error=error[i],
+                    lower_bound=lo if bounded else 1.-b[pos] if m=="ACCURACY_TRAINED" else None,
+                    upper_bound=scenario[1] if bounded else None,
+                    at_lower_bound=bool(bounded and abs(displays[m][pos]-lo)<1e-8),
+                    at_upper_bound=bool(bounded and abs(displays[m][pos]-scenario[1])<1e-8),
+                    positive_floor=bool(abs(shown[i]-1.)<1e-8), regime=regime[i],
+                    effective_adoption=float((p[i]-b[pos])/displays[m][pos])
+                        if size[i]>1e-8 and m!="HINDSIGHT" else None,
+                    block=int(z[i]), booked_block=int(booked_z[i]),
+                    original_block=int(c.original[i]), moved=bool(z[i]!=booked_z[i])))
+    return components, blocks, cases
+
+
+def write_rows(path, rows, append=False):
+    if rows:
+        pd.DataFrame(rows).to_csv(path, index=False, mode="a" if append else "w",
+                                  header=not append)
+
+
+def evaluate_all(ctx, X, args):
+    cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
+    for j, scenario in enumerate(args.scenarios):
+        scores, displays = frozen_displays(ctx, X, args, scenario)
+        rows = evaluation_rows(ctx, args, scenario, scores, displays, scenario, cache)
+        for file, records in zip(("component_results.csv", "block_results.csv.gz",
+                                  "case_results.csv.gz"), rows):
+            write_rows(args.out/file, records, append=j>0)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    configure_model()
     prepare_output(args)
-    policy_runner.configure_model(argparse.Namespace(turnover=0.))
-    with args.context.open("rb") as input_file:
-        context = pickle.load(input_file)
-    if args.stage in ("train", "all"):
-        fit_initializer(context, args)
-        for scenario in args.scenarios:
-            selected = train_decision_policy(args, scenario)
-            root = root_for(args, scenario, selected["mu"])
-            fit_response_policy(context, args, scenario, root)
-    if args.stage in ("evaluate", "all"):
-        evaluate_grid(context, args)
-    if args.stage == "cross-evaluate":
-        from pilot.response_stress import cross_evaluate
-        cross_evaluate(context, args)
+    with args.context.open("rb") as stream:
+        ctx = pickle.load(stream)
+    if ctx["metadata"].get("schema") != "paper_v2":
+        raise ValueError("Prepare a fresh paper_v2 context")
+    X, held = feature_matrices(ctx)
+    if args.stage in ("all", "cv"):
+        from pilot.tune import tune
+        tune(ctx, args)
+    if args.stage in ("all", "train"):
+        selected = json.loads((args.out/"selected_hyperparameters.json").read_text())
+        train_all(ctx, X, args, selected)
+    if args.stage in ("all", "evaluate"):
+        evaluate_all(ctx, held, args)
+    if args.stage in ("all", "stress"):
+        from pilot.response_stress import stress
+        stress(ctx, held, args)
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ def prepare(workbook: Path, output: Path, train_fraction=.75):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workbook", type=Path, required=True)
-    parser.add_argument("--out", type=Path, default=Path("artifacts/context.pkl"))
+    parser.add_argument("--out", type=Path, default=Path("artifacts/paper_v2_context/context.pkl"))
     parser.add_argument("--train-fraction", type=float, default=.75)
     args = parser.parse_args()
     prepare(args.workbook, args.out, args.train_fraction)
