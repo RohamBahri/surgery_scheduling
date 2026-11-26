@@ -150,7 +150,7 @@ def _model(week, seconds, threads):
 
 
 def _cost(m, x, used, by_room, duration, *, exact, name):
-    """J=480K-sum(d)-turnover*n+turnover*used+2.75sum(OT).
+    """J=480K-sum(d)-turnover*n+turnover*used+(1+OVERTIME)*sum(OT).
 
     MAX oracles require exact actual-duration overtime, enforced by a binary
     disjunction. The negative predicted-cost term automatically tightens its
