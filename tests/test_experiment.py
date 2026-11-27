@@ -41,3 +41,26 @@ def test_incomplete_evaluation_fails_closed(tmp_path):
     args=SimpleNamespace(out=tmp_path,cores=1,plan_seconds=5,retry_seconds=5)
     with pytest.raises(RuntimeError,match="uncertified"):
         exp.solve_with_retry(Cache(),[("toy",None,np.arange(1))],np.array([10.]),"test",args)
+
+
+def test_extra_retry_reuses_contract_and_only_retries_failures(tmp_path, monkeypatch):
+    context = tmp_path/"context.pkl"
+    context.write_bytes(b"toy")
+    common = ["--context", str(context), "--out", str(tmp_path/"run")]
+    exp.prepare_output(exp.parse_args(common))
+    args = exp.parse_args(common+["--stage", "stress", "--extra-retry-seconds", "3600"])
+    exp.prepare_output(args)
+    calls = []
+    class Cache:
+        def __init__(self, out, cores, seconds):
+            self.seconds = seconds
+        def solve(self, items, durations, tag, tie):
+            keys = [key for key, _, _ in items]
+            calls.append((self.seconds, keys, tie))
+            return {key: {"complete": key=="a" or self.seconds>=3600} for key in keys}
+    monkeypatch.setattr(exp.training, "PlannerCache", Cache)
+    plans = exp.solve_with_retry(Cache(None, 1, 300),
+        [("a", None, np.array([0])), ("b", None, np.array([1]))],
+        np.array([10.,20.]), "test", args)
+    assert all(row["complete"] for row in plans.values())
+    assert calls == [(300, ["a", "b"], True), (900, ["b"], True), (3600, ["b"], True)]

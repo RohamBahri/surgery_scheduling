@@ -37,3 +37,16 @@ Use `--stage all` to combine the four experiment stages. `--help` lists the sett
 The experiment writes candidate scores, selected hyperparameters, policy coefficients, MM trajectories, and complete case/block/component results. Planner checkpoints are content-based and shared across stages. Evaluation retries uncertified components and stops rather than silently discarding weeks. The reporting command writes weekly, hospital and overall summaries, booking-error threshold tables, paired differences, stability diagnostics and figures. Optional `--bootstrap` computes conditional paired weekly and moving-block intervals from saved observations only.
 
 The cohort and evaluation are retrospective. Historical results have been examined during development; the later weeks are not an untouched prospective sample.
+
+
+## Resume an incomplete evaluation
+
+Keep the original run directory, context, and options. For a component still uncertified after the original 900-second retry, use an extra time limit without changing the experiment contract:
+
+```bash
+python -m pilot.experiment --stage evaluate --extra-retry-seconds 3600
+python -m pilot.experiment --stage stress --extra-retry-seconds 3600
+python -m analysis.report
+```
+
+Already certified plans at the original limits are reused; only unresolved components reach the extra limit. For a complete main evaluation with unfinished stress tests, use `python -m analysis.report --main-only`, which writes to `publication_main`. Main coverage is always checked. No change to the planning objective, tie rule, or training settings is made.

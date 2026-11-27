@@ -39,6 +39,8 @@ def parse_args(argv=None):
     p.add_argument("--cores", type=int, default=15)
     p.add_argument("--plan-seconds", type=float, default=300)
     p.add_argument("--retry-seconds", type=float, default=900)
+    p.add_argument("--extra-retry-seconds", nargs="+", type=float, default=[],
+                   help="Additional increasing time limits for unresolved evaluation components only")
     p.add_argument("--case-steps", type=int, default=200)
     p.add_argument("--vf-outers", type=int, default=30)
     p.add_argument("--vf-pdca-steps", type=int, default=50)
@@ -58,11 +60,16 @@ def parse_args(argv=None):
                    a.cv_outers, a.cv_pdca_steps, a.radius, a.plan_seconds) <= 0
             or a.retry_seconds < a.plan_seconds):
         p.error("Invalid experimental configuration")
+    if a.extra_retry_seconds and (a.stage not in ("evaluate", "stress") or
+            any(not np.isfinite(v) for v in a.extra_retry_seconds) or
+            any(y <= x for x, y in zip([a.retry_seconds] + a.extra_retry_seconds,
+                                       a.extra_retry_seconds))):
+        p.error("Extra retries must be increasing, above --retry-seconds, for evaluate or stress")
     return a
 
 
 def prepare_output(args):
-    spec = {k: v for k, v in vars(args).items() if k not in ("stage", "context", "out")}
+    spec = {k: v for k, v in vars(args).items() if k not in ("stage", "context", "out", "extra_retry_seconds")}
     spec["scenarios"] = [list(s) for s in args.scenarios]
     spec.update(schema="paper_v2", context_sha256=training.sha(args.context.read_bytes()),
                 costs=[C_UNDER, C_OVER], tuning_scenario=list(TUNING_SCENARIO),
@@ -163,13 +170,20 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cv=False,
 
 def solve_with_retry(cache, items, durations, tag, args, tie=True):
     plans = cache.solve(items, durations, tag, tie=tie)
-    unresolved = [(key, c, rows) for key, c, rows in items if not plans[key]["complete"]]
-    if unresolved and args.retry_seconds > args.plan_seconds:
-        retry = training.PlannerCache(args.out, args.cores, args.retry_seconds)
-        plans.update(retry.solve(unresolved, durations, tag+"_retry", tie=tie))
+    limits = ([args.retry_seconds] if args.retry_seconds > args.plan_seconds else [])
+    limits += getattr(args, "extra_retry_seconds", [])
+    for seconds in limits:
+        unresolved = [(key, c, rows) for key, c, rows in items if not plans[key]["complete"]]
+        if not unresolved:
+            break
+        retry = training.PlannerCache(args.out, args.cores, seconds)
+        plans.update(retry.solve(unresolved, durations, f"{tag}_retry_{seconds:g}s", tie=tie))
     failed = [key for key, _, _ in items if not plans[key]["complete"]]
     if failed:
-        raise RuntimeError(f"{tag}: {len(failed)} uncertified components; first={failed[:3]}")
+        details = {key: {field: plans[key].get(field) for field in
+                   ("status", "primary_status", "hash_status", "uniqueness_status", "cost", "bound")}
+                   for key in failed[:3]}
+        raise RuntimeError(f"{tag}: {len(failed)} uncertified components; first={details}")
     return plans
 
 

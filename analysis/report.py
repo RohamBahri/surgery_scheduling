@@ -205,7 +205,7 @@ def main_figures(summary, weekly, figures):
     save_figure(fig, figures, "accuracy_vs_weekly_overtime")
 
 
-def report(run: Path, context: Path, output: Path, bootstrap=False):
+def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=False):
     tables, figures = output/"tables", output/"figures"
     tables.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
@@ -216,8 +216,11 @@ def report(run: Path, context: Path, output: Path, bootstrap=False):
     contract = json.loads((run/"experiment_contract.json").read_text())
     from pilot.experiment import scenario_id
     expected_scenarios = {scenario_id(*pair) for pair in contract["scenarios"]}
-    if set(components.scenario) != expected_scenarios:
-        raise ValueError("Main evaluation does not contain every configured scenario")
+    observed_scenarios = set(components.scenario)
+    if observed_scenarios != expected_scenarios:
+        raise ValueError(f"{run}: main scenario coverage mismatch; "
+                         f"missing={sorted(expected_scenarios-observed_scenarios)}, "
+                         f"unexpected={sorted(observed_scenarios-expected_scenarios)}")
     with context.open("rb") as stream:
         expected_components = {key for key, _, _ in pickle.load(stream)["eval"]}
     if set(components.component) != expected_components:
@@ -236,9 +239,21 @@ def report(run: Path, context: Path, output: Path, bootstrap=False):
     numbers = dict(data=data, evaluation="retrospective; outcomes inspected during earlier development",
                    scenarios=summary.to_dict("records"))
     stress = run/"stress_component_results.csv"
-    if stress.exists():
+    numbers["stress_status"] = "not requested" if main_only else "not available"
+    if stress.exists() and not main_only:
+        from pilot.response_stress import stress_settings
         rows = read_csv(stress)
+        expected = {(scenario_id(*nominal), label)
+                    for nominal, settings in stress_settings([tuple(p) for p in contract["scenarios"]])
+                    for label, _, _ in settings}
+        observed = set(zip(rows.scenario, rows.stress))
+        if observed != expected or set(rows.component) != expected_components:
+            raise ValueError(f"Stress evaluation incomplete; missing={sorted(expected-observed)}; "
+                             "resume stress or use --main-only")
         check_coverage(rows)
+        if set(rows.method) != set(METHODS)-{"PERFECT_ADVICE"}:
+            raise ValueError("Stress evaluation missing methods")
+        numbers["stress_status"] = "complete"
         stress_weekly, stress_summary = summarize(rows)
         stress_weekly.to_csv(run/"stress_weekly.csv", index=False)
         stress_summary.to_csv(run/"stress_summary.csv", index=False)
@@ -276,8 +291,10 @@ def main():
     parser.add_argument("--context", type=Path, default=DEFAULT_CONTEXT)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--bootstrap", action="store_true")
+    parser.add_argument("--main-only", action="store_true", help="Do not read stress results")
     args = parser.parse_args()
-    report(args.run, args.context, args.out or args.run/"publication", args.bootstrap)
+    output = args.out or args.run/("publication_main" if args.main_only else "publication")
+    report(args.run, args.context, output, args.bootstrap, args.main_only)
 
 
 if __name__ == "__main__":
