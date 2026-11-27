@@ -1,6 +1,6 @@
 # UHN surgery planning: revised retrospective experiment
 
-One dataset, three learned policies (Accuracy-trained, Response-aware, Decision-aware), and three references (Booked, Perfect advice, Hindsight). The fixed roster, eligibility reconstruction, hash tie rule and common structural features are unchanged.
+One dataset, three learned policies (Accuracy-trained, Response-aware, Decision-aware), and three references (Booked, Perfect advice, Hindsight). The fixed roster, eligibility reconstruction and common structural features are unchanged. Scheduling now returns a certified primary-cost optimum without a secondary objective.
 
 ## Run
 
@@ -49,4 +49,18 @@ python -m pilot.experiment --stage stress --extra-retry-seconds 3600
 python -m analysis.report
 ```
 
-Already certified plans at the original limits are reused; only unresolved components reach the extra limit. For a complete main evaluation with unfinished stress tests, use `python -m analysis.report --main-only`, which writes to `publication_main`. Main coverage is always checked. No change to the planning objective, tie rule, or training settings is made.
+Already certified plans at the original limits are reused; only unresolved components reach the extra limit. For a complete main evaluation with unfinished stress tests, use `python -m analysis.report --main-only`, which writes to `publication_main`. Main coverage is always checked. No change to the primary planning objective or training settings is made.
+
+
+## Resume the previous hash-era run without retraining
+
+For a completed set of learned policies, keep the same original settings and directory and run only:
+
+```bash
+python -m pilot.experiment --stage evaluate --cores 15
+python -m analysis.report --main-only
+python -m pilot.experiment --stage stress --cores 15
+python -m analysis.report
+```
+
+The first evaluation archives old main/stress output under `archive_hash_evaluation/` and uses a separate `plans_primary/` cache. It does not change the selected hyperparameters, learned coefficients or training trajectories. Every method and scenario is reevaluated with the same primary-only planner, using the existing fixed single-threaded solver portfolio. Multiple primary-optimal schedules are allowed. The run contract records that the migrated DA hyperparameters were selected using the former hash-based validation scheduler; the fresh evaluation does not claim they were retuned under the new rule. Do not run CV or train in the migrated directory. A fresh run from scratch uses primary-only planning for both tuning and evaluation.

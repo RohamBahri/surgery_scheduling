@@ -1,9 +1,8 @@
-"""Certified weekly scheduling solver with deterministic hash tie-breaking.
+"""Certified primary-cost weekly scheduling solver.
 
 The mathematical model and realized-cost evaluation live in weekly_planner;
 this module strengthens its MILP and certifies deployed assignments.
 """
-import hashlib
 import math
 import time
 from dataclasses import dataclass
@@ -12,7 +11,7 @@ import numpy as np
 
 from .weekly_planner import (
     CAPACITY, TURNOVER, OVERTIME, Result, _cost, _assignment,
-    _feasible_duration, _objective_tolerance, _check_reconstruction,
+    _feasible_duration, _check_reconstruction,
     evaluate, loads,
 )
 
@@ -52,7 +51,7 @@ def conservation_certificate(week, duration):
     sum_j max(CAPACITY-L_j,0)+OVERTIME*max(L_j-CAPACITY,0)
     >= max(K*CAPACITY-W,0)+OVERTIME*max(W-K*CAPACITY,0).
     A feasible original assignment matching the bound is globally optimal.
-    A cost proof does not select a unique deployed hash-optimal assignment.
+    No secondary objective is needed.
     """
     if len(mandatory_slots(week)) != week.k:
         return None
@@ -74,243 +73,92 @@ def conservation_certificate(week, duration):
 
 @dataclass
 class ScheduleResult(Result):
-    """Audit trail for the exact deployed selection, not merely its cost."""
+    """Primary optimization audit trail."""
     primary_status: str = ""
-    hash_status: str = ""
-    uniqueness_status: str = ""
-    hash_seed: int = 0
-    hash_score: int | None = None
-    hash_unique: bool = False
     primary_gurobi_seed: int | None = None
     primary_configuration: str = ""
     primary_attempts: tuple = ()
-    hash_attempts: tuple = ()
-    uniqueness_seconds: float = 0.
-    primary_tolerance: float = 0.
 
 
-def hash_weight(seed, case_id, weekday, room):
-    """Stable integer priority; neither performed assignments nor outcomes enter."""
-    message = f"{int(seed)}|{int(case_id)}|{int(weekday)}|{room}".encode("utf-8")
-    return 1 + int.from_bytes(hashlib.sha256(message).digest()[:8], "big") % (1 << 20)
+def solve_week(week, duration, *, seconds=120., threads=1):
+    """Return a certified primary optimum, with no secondary objective.
 
-
-def hash_score(week, assignment, seed=0):
-    return sum(hash_weight(seed, week.case_ids[i], *week.slots[int(j)])
-               for i, j in enumerate(assignment))
-
-
-def _hash_expression(week, x, seed):
-    import gurobipy as gp
-    return gp.quicksum(
-        hash_weight(seed, week.case_ids[i], *week.slots[j]) * x[i, j]
-        for i in range(week.n)
-        for j in week.allowed[int(week.surgeon[i])]
-    )
-
-
-def solve_week(week, duration, *, seconds=120., threads=1, tie=True,
-               hash_seed=None):
-    """Certify primary scheduling cost, then deterministic hash winner.
-
-    Uncertified time-limited primary, hash, or uniqueness solves cannot be
-    passed off as completed deployments. A bounded portfolio of Gurobi
-    configurations is used for difficult primary MIPs, without altering the
-    feasible set, duration data, or optimality requirements.
+    The fixed portfolio of solver settings, single-threaded by default,
+    is independent of actual durations. Multiple optima are allowed.
     """
     from gurobipy import GRB
-    seed = 0 if hash_seed is None else int(hash_seed)
-    if seed < 0 or not math.isfinite(seconds) or seconds <= 0 or threads < 1:
-        raise ValueError("Invalid hash seed, time budget, or thread count")
+    if not math.isfinite(seconds) or seconds <= 0 or threads < 1:
+        raise ValueError("Invalid time budget or thread count")
     d = _feasible_duration(week, duration)
     week.validate()
     start = time.monotonic()
     if all(len(week.allowed[int(s)]) == 1 for s in week.surgeon):
         z = list(map(int, week.original))
-        val = evaluate(week, z, d)["cost"]
-        return ScheduleResult(z, val, val, True, "ANALYTIC_UNIQUE", 0.,
-                              True, True, 0., 0.,
-                              primary_status="ANALYTIC_UNIQUE",
-                              hash_status="ANALYTIC_UNIQUE",
-                              uniqueness_status="UNIQUE_FEASIBLE",
-                              hash_seed=seed, hash_score=hash_score(week,z,seed),
-                              hash_unique=True)
+        value = evaluate(week, z, d)["cost"]
+        return ScheduleResult(z, value, value, True, "ANALYTIC_UNIQUE", 0.,
+                              primary_complete=True, primary_status="ANALYTIC_UNIQUE")
 
     cert = conservation_certificate(week, d)
+    if cert is not None:
+        elapsed = time.monotonic()-start
+        return ScheduleResult(cert["assignment"], cert["value"], cert["bound"],
+                              True, "OPTIMAL_PRIMARY", elapsed, primary_complete=True,
+                              primary_seconds=elapsed, primary_status="ANALYTIC_CONSERVATION",
+                              primary_configuration="analytic")
+
     m, x, used, by_room = _model(week, seconds, threads)
     attempts = []
-    hash_attempts = []
-    best_bound = None
-    primary_z = None
-    primary_cost = None
-    primary_opt = None
-    primary_status = hash_status = uniqueness_status = ""
+    best_bound = best_cost = best_z = None
+    primary_status = "NO_TIME"
     config_name = ""
     config_seed = None
-    selected = None
-    hash_best = None
-    hash_unique = False
-    uniqueness_elapsed = 0.
-    primary_elapsed = 0.
-    tol = 0.
-
-    def outcome(status, complete=False, primary_ok=False, tie_ok=False):
-        elapsed = time.monotonic() - start
-        z = selected if selected is not None else primary_z
-        checked = evaluate(week,z,d)["cost"] if z is not None else None
-        return ScheduleResult(
-            z, checked, best_bound, complete, status, elapsed,
-            primary_ok, tie_ok, primary_elapsed, max(0., elapsed-primary_elapsed),
-            primary_status=primary_status, hash_status=hash_status,
-            uniqueness_status=uniqueness_status, hash_seed=seed,
-            hash_score=hash_best, hash_unique=hash_unique,
-            primary_gurobi_seed=config_seed, primary_configuration=config_name,
-            primary_attempts=tuple(attempts),hash_attempts=tuple(hash_attempts),
-            uniqueness_seconds=uniqueness_elapsed, primary_tolerance=tol)
-
+    complete = False
     try:
-        primary = _cost(m, x, used, by_room, d, exact=False, name="plan")
-        m.setObjective(primary, GRB.MINIMIZE)
-        if cert is not None:
-            primary_opt = cert["value"]
-            primary_z = list(map(int, cert["assignment"]))
-            primary_cost = primary_opt
-            best_bound = cert["bound"]
-            primary_status, config_name = "ANALYTIC_CONSERVATION", "analytic"
-        else:
-            configs = (("default-0",0,0,-1,-1),
-                       ("focused-11",11,3,2,2),
-                       ("default-41",41,0,-1,-1),
-                       ("focused-73",73,3,2,2))
-            cap = float(seconds if not tie else .65*seconds)
-            for idx,(name,gseed,focus,cuts,symmetry) in enumerate(configs):
-                remaining = cap-(time.monotonic()-start)
-                if remaining <= .005:
-                    break
-                budget = (min(45., remaining*.30) if idx == 0
-                          else min(60., remaining*.45) if idx == 1
-                          else remaining*.50 if idx == 2 else remaining)
-                if idx:
-                    m.reset()
-                m.Params.Seed = gseed
-                m.Params.MIPFocus = focus
-                m.Params.Cuts = cuts
-                m.Params.Symmetry = symmetry
-                # Internal concurrent MIP shares the caller's thread allocation.
-                m.Params.ConcurrentMIP = 2 if idx and threads >= 2 else 1
-                m.Params.TimeLimit = max(.001, budget)
-                m.optimize()
-                attempts.append(dict(configuration=name, gurobi_seed=gseed,
-                                     status=str(m.Status), seconds=float(m.Runtime)))
-                if m.SolCount:
-                    z = _assignment(week,x)
-                    checked = _check_reconstruction(m.ObjVal,
-                                   evaluate(week,z,d)["cost"])
-                    if primary_cost is None or checked < primary_cost:
-                        primary_z,primary_cost = z,checked
-                if m.Status in (GRB.OPTIMAL,GRB.TIME_LIMIT,GRB.SUBOPTIMAL):
-                    bound = float(m.ObjBound)
-                    if math.isfinite(bound):
-                        best_bound = bound if best_bound is None else max(best_bound,bound)
-                if m.Status == GRB.OPTIMAL:
-                    primary_opt = float(m.ObjVal)
-                    primary_status = "OPTIMAL"
-                    config_name, config_seed = name, gseed
-                    break
-            if primary_opt is None:
-                primary_elapsed = time.monotonic()-start
-                primary_status = attempts[-1]["status"] if attempts else "NO_TIME"
-                return outcome("PRIMARY_UNRESOLVED")
-        primary_elapsed = time.monotonic()-start
-        if best_bound is not None:
-            # A numerical dual bound must not exceed a reconstructed feasible
-            # primal: this is the conservative input to the regret certificate.
-            best_bound = min(float(best_bound),float(primary_cost))
-        tol = _objective_tolerance(primary_opt)
-        if not tie:
-            selected = primary_z
-            return outcome("OPTIMAL_PRIMARY", True, True, True)
-
-        m.addConstr(primary <= primary_opt+tol, name="primary_tie_set")
-        for ordinal in (0,1):
-            priority = _hash_expression(week,x,seed+ordinal)
-            m.setObjective(priority, GRB.MINIMIZE)
-            m.Params.Cutoff = GRB.INFINITY
-            m.Params.TimeLimit = max(.001, seconds-(time.monotonic()-start))
+        m.setObjective(_cost(m, x, used, by_room, d, exact=False, name="plan"), GRB.MINIMIZE)
+        configs = (("default-0",0,0,-1,-1),
+                   ("focused-11",11,3,2,2),
+                   ("default-41",41,0,-1,-1),
+                   ("focused-73",73,3,2,2))
+        for idx, (name, seed, focus, cuts, symmetry) in enumerate(configs):
+            remaining = seconds-(time.monotonic()-start)
+            if remaining <= .005:
+                break
+            budget = (min(45., remaining*.30) if idx == 0
+                      else min(60., remaining*.45) if idx == 1
+                      else remaining*.50 if idx == 2 else remaining)
+            if idx:
+                m.reset()
+            m.Params.Seed = seed
+            m.Params.MIPFocus = focus
+            m.Params.Cuts = cuts
+            m.Params.Symmetry = symmetry
+            m.Params.ConcurrentMIP = 2 if idx and threads >= 2 else 1
+            m.Params.TimeLimit = max(.001, budget)
             m.optimize()
-            hash_status = str(m.Status)
-            hash_attempts.append(dict(stage=ordinal,hash_seed=seed+ordinal,
-                                      status=hash_status, seconds=float(m.Runtime)))
-            if m.Status != GRB.OPTIMAL or not m.SolCount:
-                return outcome("HASH_UNRESOLVED",primary_ok=True)
-            selected = _assignment(week,x)
-            hash_best = hash_score(week,selected,seed+ordinal)
-            if abs(m.ObjVal-hash_best) > .25:
-                raise AssertionError("Reconstructed integer hash objective differs")
-            # Check uniqueness WITHOUT fixing the hash to its incumbent score.
-            # The objective and integer cutoff already prove whether another
-            # schedule can attain this score. The extra constraint needlessly
-            # makes the exclusion MIP harder on large components.
-            winner = list(selected)
-            exclude = m.addConstr(
-                sum(x[i,int(winner[i])] for i in range(week.n)) <= week.n-1,
-                name=f"exclude_hash_{ordinal}")
-            m.setObjective(priority, GRB.MINIMIZE)
-            m.Params.Cutoff = hash_best+.5
-            m.Params.TimeLimit = max(.001, seconds-(time.monotonic()-start))
-            t_unique = time.monotonic()
-            m.optimize()
-            uniqueness_elapsed += time.monotonic()-t_unique
-            hash_attempts[-1]['uniqueness_status'] = str(m.Status)
-            hash_attempts[-1]['uniqueness_seconds'] = time.monotonic()-t_unique
-            if m.Status in (GRB.INFEASIBLE,GRB.CUTOFF):
-                hash_unique = True
-                uniqueness_status = "UNIQUE_CERTIFIED"
-            elif m.Status == GRB.OPTIMAL and m.SolCount:
-                if m.ObjVal > hash_best+.5:
-                    hash_unique = True
-                    uniqueness_status = "UNIQUE_CERTIFIED"
-                else:
-                    uniqueness_status = "HASH_COLLISION_CERTIFIED"
-            else:
-                uniqueness_status = "UNIQUE_UNVERIFIED_"+str(m.Status)
-            m.remove(exclude)
-            m.update()
-            m.Params.Cutoff = GRB.INFINITY
-            selected = winner
-            if hash_unique:
-                if evaluate(week,selected,d)["cost"] > primary_opt+tol+1e-6:
-                    raise AssertionError("Deployed assignment exceeds primary tie tolerance")
-                return outcome("OPTIMAL",True,True,True)
-            if uniqueness_status.startswith("UNIQUE_UNVERIFIED"):
-                return outcome("HASH_UNIQUENESS_UNRESOLVED",primary_ok=True)
-            # A certified collision needs the preceding hash optimum fixed
-            # before optimizing any lower-priority hash or canonical fallback.
-            m.addConstr(priority <= hash_best, name=f"hash_tie_{ordinal}")
-            m.update()
-
-        # Two actual score collisions: deterministic exact lexicographic
-        # fallback, restricted to the optima of both hash criteria.
-        base = week.k+1
-        chunk = max(1,int(math.log(1e6)/math.log(base)))
-        for first in range(0,week.n,chunk):
-            indices = list(range(first,min(week.n,first+chunk)))
-            lex = sum(base**(len(indices)-pos-1)*j*x[i,j]
-                      for pos,i in enumerate(indices)
-                      for j in week.allowed[int(week.surgeon[i])])
-            m.setObjective(lex,GRB.MINIMIZE)
-            m.Params.TimeLimit = max(.001,seconds-(time.monotonic()-start))
-            m.optimize()
-            if m.Status != GRB.OPTIMAL or not m.SolCount:
-                uniqueness_status = "LEX_FALLBACK_UNRESOLVED"
-                return outcome("HASH_COLLISION_FALLBACK_UNRESOLVED",primary_ok=True)
-            selected = _assignment(week,x)
-            for i in indices:
-                m.addConstr(x[i,int(selected[i])] == 1)
-        hash_unique = True
-        uniqueness_status = "LEX_FALLBACK_CERTIFIED"
-        if evaluate(week,selected,d)["cost"] > primary_opt+tol+1e-6:
-            raise AssertionError("Lex fallback exceeds primary tie tolerance")
-        return outcome("OPTIMAL",True,True,True)
+            primary_status = str(m.Status)
+            attempts.append(dict(configuration=name, gurobi_seed=seed,
+                                 status=primary_status, seconds=float(m.Runtime)))
+            if m.SolCount:
+                z = _assignment(week, x)
+                checked = _check_reconstruction(m.ObjVal, evaluate(week,z,d)["cost"])
+                if best_cost is None or checked < best_cost:
+                    best_z, best_cost = z, checked
+            if m.Status in (GRB.OPTIMAL, GRB.TIME_LIMIT, GRB.SUBOPTIMAL):
+                bound = float(m.ObjBound)
+                if math.isfinite(bound):
+                    best_bound = bound if best_bound is None else max(best_bound, bound)
+            if m.Status == GRB.OPTIMAL and m.SolCount:
+                complete = True
+                primary_status = "OPTIMAL"
+                config_name, config_seed = name, seed
+                break
+        if best_bound is not None and best_cost is not None:
+            best_bound = min(best_bound, best_cost)
+        elapsed = time.monotonic()-start
+        return ScheduleResult(best_z, best_cost, best_bound, complete,
+                              "OPTIMAL_PRIMARY" if complete else "PRIMARY_UNRESOLVED",
+                              elapsed, primary_complete=complete, primary_seconds=elapsed,
+                              primary_status=primary_status, primary_gurobi_seed=config_seed,
+                              primary_configuration=config_name, primary_attempts=tuple(attempts))
     finally:
         m.dispose()

@@ -81,7 +81,7 @@ def test_direct_mm_accepts_only_proven_exact_vf_improvement(tmp_path,monkeypatch
     assert out["theta"]==[20.]
 
 
-def test_hash_only_primary_cost_when_gurobi_available():
+def test_primary_cost_without_secondary_objective_when_gurobi_available():
     gp=pytest.importorskip("gurobipy")
     try:
         probe=gp.Model()
@@ -94,9 +94,12 @@ def test_hash_only_primary_cost_when_gurobi_available():
         pytest.skip("No working Gurobi license")
     from surgery.schedule_solver import solve_week
     w=example()
-    out=solve_week(w,w.booked,seconds=40.,threads=1,tie=True,hash_seed=0)
-    assert out.complete,(out.status,out.hash_status)
-    assert out.hash_unique
-    assert out.primary_complete and out.tie_complete
+    out=solve_week(w,w.booked,seconds=40.,threads=1)
+    assert out.complete,(out.status,out.primary_status)
+    assert out.primary_complete
+    assert not out.tie_complete
+    assert out.status == "OPTIMAL_PRIMARY"
+    again=solve_week(w,w.booked,seconds=40.,threads=1)
+    assert again.assignment == out.assignment
     assert evaluate(w,out.assignment,w.booked)["cost"]==pytest.approx(
         evaluate(w,[0,0,1,1],w.booked)["cost"])

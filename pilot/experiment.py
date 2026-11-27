@@ -75,8 +75,39 @@ def prepare_output(args):
                 costs=[C_UNDER, C_OVER], tuning_scenario=list(TUNING_SCENARIO),
                 rho=1, normalization="week", minimum_display=1)
     path = args.out / "experiment_contract.json"
-    if path.exists() and json.loads(path.read_text()) != spec:
-        raise ValueError("Experiment settings changed; use a new output directory")
+    if path.exists():
+        old = json.loads(path.read_text())
+        protocol = old.pop("evaluation_planner", None)
+        tuning = old.pop("tuning_planner", None)
+        if old != spec:
+            raise ValueError("Experiment settings changed; use a new output directory")
+        if protocol is None:
+            if args.stage not in ("evaluate", "stress"):
+                raise ValueError("Existing hash-era run: resume evaluate/stress, or use a fresh directory")
+            required = [args.out/"selected_hyperparameters.json", args.out/"accuracy"/"policy.json"]
+            required += [policy_root(args, scenario, method)/"policy.json"
+                         for scenario in args.scenarios for method in LEARNED[1:]]
+            if not all(p.is_file() for p in required):
+                raise ValueError("Migration requires completed tuning and all final policies")
+            archive = args.out/"archive_hash_evaluation"
+            archive.mkdir(exist_ok=True)
+            save(archive/"experiment_contract.json", old)
+            for name in ("component_results.csv", "block_results.csv.gz", "case_results.csv.gz",
+                         "stress_component_results.csv", "main_results.csv", "weekly_results.csv",
+                         "hospital_results.csv", "scenario_contrasts.csv", "stress_weekly.csv",
+                         "stress_summary.csv", "publication", "publication_main"):
+                source = args.out/name
+                if source.exists():
+                    source.rename(archive/name)
+            tuning = "hash"
+            print("Archived old evaluation; reusing frozen policies and selected hyperparameters", flush=True)
+        elif protocol != "primary_only" or tuning not in ("hash", "primary_only"):
+            raise ValueError("Unknown evaluation/tuning protocol")
+        if tuning == "hash" and args.stage not in ("evaluate", "stress"):
+            raise ValueError("Migrated run has frozen hash-era tuning; use a fresh directory to retune")
+    else:
+        tuning = "primary_only"
+    spec.update(evaluation_planner="primary_only", tuning_planner=tuning)
     save(path, spec)
 
 
@@ -123,7 +154,7 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cv=False,
     elif method == "DECISION_AWARE":
         cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
         def oracle(items, durations, k):
-            return cache.solve(items, durations, f"{root.name}_mm{k}", tie=False)
+            return cache.solve(items, durations, f"{root.name}_mm{k}")
         result = mm_vf(ctx["train"], b, X, mapping, actual, start=start, root=root,
                        lam=lam, accuracy_mu=mu, radius=args.radius,
                        iterations=args.cv_outers if cv else args.vf_outers,
@@ -168,8 +199,8 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cv=False,
     return w
 
 
-def solve_with_retry(cache, items, durations, tag, args, tie=True):
-    plans = cache.solve(items, durations, tag, tie=tie)
+def solve_with_retry(cache, items, durations, tag, args):
+    plans = cache.solve(items, durations, tag)
     limits = ([args.retry_seconds] if args.retry_seconds > args.plan_seconds else [])
     limits += getattr(args, "extra_retry_seconds", [])
     for seconds in limits:
@@ -177,11 +208,11 @@ def solve_with_retry(cache, items, durations, tag, args, tie=True):
         if not unresolved:
             break
         retry = training.PlannerCache(args.out, args.cores, seconds)
-        plans.update(retry.solve(unresolved, durations, f"{tag}_retry_{seconds:g}s", tie=tie))
+        plans.update(retry.solve(unresolved, durations, f"{tag}_retry_{seconds:g}s"))
     failed = [key for key, _, _ in items if not plans[key]["complete"]]
     if failed:
         details = {key: {field: plans[key].get(field) for field in
-                   ("status", "primary_status", "hash_status", "uniqueness_status", "cost", "bound")}
+                   ("status", "primary_status", "primary_configuration", "cost", "bound")}
                    for key in failed[:3]}
         raise RuntimeError(f"{tag}: {len(failed)} uncertified components; first={details}")
     return plans
@@ -199,8 +230,7 @@ def train_all(ctx, X, args, selected):
     at = fit_accuracy(ctx, X, selected["ACCURACY_TRAINED"]["lam"], args, args.out/"accuracy")
     cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
     actual = ctx["fit"]["actual"]
-    # Hindsight only needs a certified primary optimum, not a deployed tie.
-    plans = solve_with_retry(cache, ctx["train"], actual, "training_hindsight", args, tie=False)
+    plans = solve_with_retry(cache, ctx["train"], actual, "training_hindsight", args)
     hindsight = sum(evaluate(c, plans[key]["assignment"], c.actual)["overtime"]
                     for key, c, _ in ctx["train"])
     for scenario in args.scenarios:

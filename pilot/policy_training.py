@@ -27,10 +27,10 @@ def sha(contents):
 
 
 def _plan_job(job):
-    key,c,d,seconds,tie=job
+    key,c,d,seconds=job
     from surgery.schedule_solver import solve_week
     result=solve_week(c,np.asarray(d,float),seconds=seconds,
-                      threads=1,tie=tie,hash_seed=0)
+                      threads=1)
     # A time-limited optimizer may return a sound incumbent without a proof.
     # Even with no incumbent, the recorded original assignment is feasible.
     assignment=(list(map(int,result.assignment))
@@ -47,11 +47,7 @@ def _plan_job(job):
                     bound=float(bound),complete=bool(result.complete),
                     status=str(result.status), seconds=float(result.seconds),
                     primary_status=str(getattr(result,"primary_status","")),
-                    balance_complete=bool(getattr(result,"balance_complete",False)),
-                    balance_objective=getattr(result,"balance_objective",None),
-                    balance_seconds=float(getattr(result,"balance_seconds",0.)),
-                    hash_status=str(getattr(result,"hash_status","")),
-                    uniqueness_status=str(getattr(result,"uniqueness_status","")),
+                    primary_configuration=result.primary_configuration,
                     max_predicted_load=float(room_loads.max()),
                     squared_loads=float(room_loads@room_loads),
                     empty_roster_rooms=int(np.sum(room_loads==0.)))
@@ -61,11 +57,11 @@ class PlannerCache:
     """One source-of-truth weekly planner, with feasible timeout handling."""
 
     def __init__(self,root,cores,seconds):
-        self.root=Path(root)/"plans"
+        self.root=Path(root)/"plans_primary"
         self.cores=max(1,int(cores))
         self.seconds=float(seconds)
 
-    def solve(self,items,durations,tag,tie=False):
+    def solve(self,items,durations,tag):
         dest=self.root
         print(f"Planning {tag}", flush=True)
         dest.mkdir(parents=True,exist_ok=True)
@@ -74,7 +70,7 @@ class PlannerCache:
             d=np.asarray(durations[rows],float)
             structure = repr((str(key), c.slots, c.case_ids.tolist(),
                 c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
-                self.seconds, tie, "paper_v2_hash", C_OVER, C_UNDER,
+                self.seconds, "paper_v2_primary", C_OVER, C_UNDER,
                 weekly_planner.TURNOVER, weekly_planner.RELAX_REQUIRED_DAYS))
             signature = sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
             path = dest / (signature + ".json")
@@ -84,7 +80,7 @@ class PlannerCache:
                 if entry.get("signature")==signature:
                     results[key]=entry["result"]
                     continue
-            pending.append(((key,c,d,self.seconds,tie),path,signature))
+            pending.append(((key,c,d,self.seconds),path,signature))
         print(tag,":",len(results),"cached,",len(pending),"to solve",flush=True)
         started=time.perf_counter()
         done=0

@@ -206,6 +206,9 @@ def main_figures(summary, weekly, figures):
 
 
 def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=False):
+    contract = json.loads((run/"experiment_contract.json").read_text())
+    if contract.get("evaluation_planner") != "primary_only":
+        raise ValueError("Run the primary-only evaluation before reporting")
     tables, figures = output/"tables", output/"figures"
     tables.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
@@ -213,7 +216,6 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
     if set(components.method) != set(METHODS):
         raise ValueError("Expected all six methods and references")
     check_coverage(components)
-    contract = json.loads((run/"experiment_contract.json").read_text())
     from pilot.experiment import scenario_id
     expected_scenarios = {scenario_id(*pair) for pair in contract["scenarios"]}
     observed_scenarios = set(components.scenario)
@@ -237,7 +239,9 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
     retained = context.parent/"retained_cases.csv"
     data = descriptive_statistics(pd.read_csv(retained), tables, figures) if retained.exists() else {}
     numbers = dict(data=data, evaluation="retrospective; outcomes inspected during earlier development",
-                   scenarios=summary.to_dict("records"))
+                   scenarios=summary.to_dict("records"),
+                   evaluation_planner=contract["evaluation_planner"],
+                   tuning_planner=contract["tuning_planner"])
     stress = run/"stress_component_results.csv"
     numbers["stress_status"] = "not requested" if main_only else "not available"
     if stress.exists() and not main_only:
