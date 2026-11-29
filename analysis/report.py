@@ -75,7 +75,7 @@ def descriptive_statistics(cases, tables, figures):
         mean_realized=("actual", "mean")).to_csv(
             tables / "cohort_by_site_and_period.csv", index=False)
 
-    # Measured on the raw retained booking in minutes, not the +1 model floor.
+    # Use retained bookings, exactly as in the model.
     quartiles = pd.qcut(cases.booked, 4, labels=False, duplicates="drop")
     detail = cases.assign(quartile=quartiles,
         absolute_error=np.abs(discrepancy)).groupby(
@@ -178,7 +178,7 @@ def summarize(components, by_site=False):
     return weekly, summary
 
 
-def main_figures(summary, weekly, figures):
+def main_figures(summary, figures):
     import matplotlib.pyplot as plt
     for metric, label, name in [
         ("overtime_saved_per_week", "Overtime saved per week (min)", "responsiveness"),
@@ -192,7 +192,7 @@ def main_figures(summary, weekly, figures):
             ax.set(title=f"Adoption = {alpha:g}", xlabel="Credibility radius (min)")
             ax.axhline(0, color="gray", linewidth=.5)
         axes[0].set_ylabel(label)
-        handles, labels = axes[1].get_legend_handles_labels()
+        handles, _ = axes[1].get_legend_handles_labels()
         if handles:
             axes[1].legend(fontsize=8)
         save_figure(fig, figures, name)
@@ -235,7 +235,7 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
         table.to_csv(tables/f"{name}.csv", index=False)
     paired_analysis(weekly, tables, bootstrap)
     (run/"scenario_contrasts.csv").write_bytes((tables/"scenario_contrasts.csv").read_bytes())
-    main_figures(summary, weekly, figures)
+    main_figures(summary, figures)
     retained = context.parent/"retained_cases.csv"
     data = descriptive_statistics(pd.read_csv(retained), tables, figures) if retained.exists() else {}
     numbers = dict(data=data, evaluation="retrospective; outcomes inspected during earlier development",

@@ -193,7 +193,6 @@ class ConvexEpigraphQP:
         from gurobipy import GRB
         if objective.mode not in ("POST","VF"):
             raise ValueError("Exact QP requires a supported DC mode")
-        self.gp=gp
         self.GRB=GRB
         self.objective=objective
         m=gp.Model("pdca_exact_epigraph")
@@ -328,7 +327,6 @@ def _solve_qp_cuts(objective, center, h_gradient, lower, upper, prox,
                 point = np.asarray(variables.X, float)
                 supporting = float(epi.X)
             else:
-                size = len(center)
                 start = np.r_[point, max(g0 + np.dot(gi, point-vi) for vi,g0,gi in cuts)]
                 def fun(x):
                     w, t = x[:-1], x[-1]

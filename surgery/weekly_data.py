@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .data import GROUPS, ROOMS, identifier
+from .data import ROOMS, identifier
 
 
 @dataclass

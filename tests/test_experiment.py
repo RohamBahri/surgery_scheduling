@@ -100,3 +100,33 @@ def test_migrate_frozen_policies_and_archive_only_evaluation(tmp_path):
     args.stage = "cv"
     with pytest.raises(ValueError, match="frozen"):
         exp.prepare_output(args)
+
+
+def test_primary_cache_compatibility(tmp_path, monkeypatch):
+    """Existing paper_v2_primary checkpoints must survive code-only cleanup."""
+    import json
+    from surgery import weekly_planner
+    from surgery.weekly_data import Week
+    from surgery.costs import C_OVER, C_UNDER
+    from pilot import policy_training as training
+
+    c = Week("TGH", "2013-01-07", ((0, "OR1"),), np.array([1]), ("S1",),
+             np.array([0]), np.array([0]), ((0,),), ((0,),),
+             np.array([120.]), np.array([140.]), ()).validate()
+    key = "toy"
+    d = c.booked
+    cache = training.PlannerCache(tmp_path, 1, 300)
+    structure = repr((str(key), c.slots, c.case_ids.tolist(),
+        c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
+        300., "paper_v2_primary", C_OVER, C_UNDER,
+        weekly_planner.TURNOVER, weekly_planner.RELAX_REQUIRED_DAYS))
+    signature = training.sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
+    path = tmp_path / "plans_primary" / (signature + ".json")
+    result = dict(assignment=[0], complete=True, status="OPTIMAL_PRIMARY",
+                  cost=360., bound=360.)
+    training.save(path, dict(signature=signature, result=result))
+
+    def forbidden(job):
+        raise AssertionError("Existing plan should be reused")
+    monkeypatch.setattr(training, "_plan_job", forbidden)
+    assert cache.solve([(key, c, np.array([0]))], d, "compatibility") == {key: result}

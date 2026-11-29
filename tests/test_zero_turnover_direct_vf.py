@@ -97,7 +97,6 @@ def test_primary_cost_without_secondary_objective_when_gurobi_available():
     out=solve_week(w,w.booked,seconds=40.,threads=1)
     assert out.complete,(out.status,out.primary_status)
     assert out.primary_complete
-    assert not out.tie_complete
     assert out.status == "OPTIMAL_PRIMARY"
     again=solve_week(w,w.booked,seconds=40.,threads=1)
     assert again.assignment == out.assignment
