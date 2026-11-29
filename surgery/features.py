@@ -1,4 +1,4 @@
-"""Schedule-independent structural features for the single decision-aware policy.
+"""Schedule-independent structural features for all learned policies.
 
 Features use only bookings, eligibility, rostered capacity and historical
 training-derived spread scores. No provisional plan, actual duration,
@@ -15,12 +15,6 @@ STRUCTURAL_NAMES=(
     "surgeon_spread_x_eligibility_pressure",
     "procedure_spread_x_eligibility_pressure",
 )
-
-
-def feature_names(schema="structural"):
-    if schema!="structural":
-        raise ValueError("Only the frozen structural VF feature schema is supported")
-    return STRUCTURAL_NAMES
 
 
 def structural_features(items, booked, history, *, capacity=480.,
@@ -105,22 +99,11 @@ def structural_features(items, booked, history, *, capacity=480.,
     return out
 
 
-def booked_plan_features(items,booked,plans,history,schema="structural",
-                         capacity=480.,turnover=None,reach=24.):
-    """Compatibility entry point; plans are deliberately ignored.
-
-    Kept only for existing structural feature tests and reproducibility.
-    """
-    feature_names(schema)
-    return structural_features(items,booked,history,
-                               capacity=capacity,turnover=turnover)
-
-
 def standardize_features(raw, scaler=None):
     """Training-fitted scaling only; do not learn scaling on evaluation cases."""
     raw=np.asarray(raw,float)
     if raw.ndim!=2:
-        raise ValueError("Plan features must be a matrix")
+        raise ValueError("Structural features must be a matrix")
     if raw.shape[1]==0:
         if scaler is not None and any(len(np.asarray(x)) for x in scaler):
             raise ValueError("Nonempty scaler for case-only feature schema")

@@ -14,6 +14,7 @@ from pilot.policy_runner import DEFAULT_CONTEXT, configure_model
 from surgery.learning import (DCObjective, ResponseDC, accuracy_display,
                               perfect_display, response, pdca, mm_vf)
 from surgery.costs import C_OVER, C_UNDER, KAPPA
+from surgery.features import structural_features, standardize_features
 from surgery.weekly_planner import CAPACITY, evaluate, loads
 
 METHODS = ("BOOKED", "ACCURACY_TRAINED", "RESPONSE_AWARE", "DECISION_AWARE",
@@ -112,8 +113,11 @@ def prepare_output(args):
 
 
 def feature_matrices(ctx):
-    train, scaler, _ = training.five_features(ctx, ctx["train"], None, "train")
-    held, _, _ = training.five_features(ctx, ctx["eval"], None, "eval", scaler=scaler)
+    """Fit structural scaling on training cases, then reuse it for evaluation."""
+    train_raw = structural_features(ctx["train"], ctx["fit"]["booked"], ctx["H"])
+    held_raw = structural_features(ctx["eval"], ctx["held"]["booked"], ctx["H_eval"])
+    train, scaler = standardize_features(train_raw)
+    held, _ = standardize_features(held_raw, scaler)
     return (np.column_stack([ctx["fit"]["X"], train]),
             np.column_stack([ctx["held"]["X"], held]))
 

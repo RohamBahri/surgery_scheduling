@@ -11,7 +11,6 @@ from scipy import sparse
 from scipy.optimize import linprog
 from surgery import weekly_planner
 from surgery.weekly_planner import evaluate, loads
-from surgery.features import booked_plan_features, feature_names, standardize_features
 from surgery.costs import C_OVER, C_UNDER
 
 def save(path,obj):
@@ -46,7 +45,7 @@ def _plan_job(job):
     return key,dict(assignment=assignment,cost=float(cost),
                     bound=float(bound),complete=bool(result.complete),
                     status=str(result.status), seconds=float(result.seconds),
-                    primary_status=str(getattr(result,"primary_status","")),
+                    primary_status=str(result.primary_status),
                     primary_configuration=result.primary_configuration,
                     max_predicted_load=float(room_loads.max()),
                     squared_loads=float(room_loads@room_loads),
@@ -84,29 +83,25 @@ class PlannerCache:
         print(tag,":",len(results),"cached,",len(pending),"to solve",flush=True)
         started=time.perf_counter()
         done=0
-        def show_progress():
+        def record(result, path, signature):
+            nonlocal done
+            key, entry = result
+            save(path, dict(signature=signature, result=entry))
+            results[key] = entry
+            done += 1
             if done % 100==0 or done==len(pending):
                 print(f"{tag}: {done}/{len(pending)} new plans "
                       f"({time.perf_counter()-started:.1f}s)",flush=True)
         if pending and self.cores==1:
             for job,path,sig in pending:
-                key,entry=_plan_job(job)
-                save(path,dict(signature=sig,result=entry))
-                results[key]=entry
-                done+=1
-                show_progress()
+                record(_plan_job(job), path, sig)
         elif pending:
             with ProcessPoolExecutor(max_workers=self.cores,
                     mp_context=get_context("spawn")) as pool:
                 futures={pool.submit(_plan_job,job):(path,sig)
                          for job,path,sig in pending}
                 for future in as_completed(futures):
-                    key,entry=future.result()
-                    path,sig=futures[future]
-                    save(path,dict(signature=sig,result=entry))
-                    results[key]=entry
-                    done+=1
-                    show_progress()
+                    record(future.result(), *futures[future])
         coverage=sum(v["complete"] for v in results.values())
         print(tag,": certified",coverage,"/",len(items),flush=True)
         return results
@@ -137,15 +132,3 @@ def lad_start(X,errors,lam,weeks,box):
     return (np.asarray(result.x[:p],float) if result.success else None,
             dict(success=bool(result.success),status=int(result.status),
                  message=str(result.message)))
-
-
-def five_features(ctx,items,cache,stage,scaler=None,plans=None,
-                  schema="structural"):
-    """Structural features do not need or inspect a provisional schedule."""
-    feature_names(schema)  # reject stale historical feature variants
-    data=ctx["fit"] if stage.startswith("train") else ctx["held"]
-    booked=np.asarray(data["booked"],float)
-    history=np.asarray(ctx["H"] if stage.startswith("train") else ctx["H_eval"],float)
-    raw=booked_plan_features(items,booked,None,history,schema="structural")
-    scaled,params=standardize_features(raw,scaler)
-    return scaled,params,None

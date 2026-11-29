@@ -1,14 +1,10 @@
 """The ONLY retained feature representation: structural, outcome-blind context."""
-import subprocess
-import sys
-
 import numpy as np
 import pytest
 
 from surgery.weekly_data import Week
-from surgery.features import (structural_features,booked_plan_features,
-                                 feature_names,standardize_features)
-from pilot.policy_training import five_features
+from surgery.features import STRUCTURAL_NAMES, structural_features, standardize_features
+from pilot.experiment import feature_matrices
 
 
 def sample():
@@ -44,33 +40,23 @@ def test_structural_eligibility_bottleneck_uses_competing_surgeons():
     np.testing.assert_allclose(z[:,5],z[:,1]*h[:,1])
 
 
-def test_features_ignore_provisional_assignment_and_actual_durations():
-    c,items,h=sample()
-    original=booked_plan_features(items,c.booked,None,h,"structural")
-    impossible={"toy":{"assignment":[-99]*c.n}}
-    changed=booked_plan_features(items,c.booked,impossible,h,"structural")
-    np.testing.assert_array_equal(original,changed)
-    c.actual[:]=[999.,1.,500.,8.]
-    other=booked_plan_features(items,c.booked,impossible,h,"structural")
-    np.testing.assert_array_equal(original,other)
-    assert len(feature_names("structural"))==6
+def test_features_ignore_actual_durations():
+    c, items, h = sample()
+    original = structural_features(items, c.booked, h)
+    c.actual[:] = [999., 1., 500., 8.]
+    np.testing.assert_array_equal(original, structural_features(items, c.booked, h))
+    assert len(STRUCTURAL_NAMES) == 6
 
 
-def test_runner_bypasses_planner_for_features_fit_and_evaluation():
-    c,items,h=sample()
-    class Forbidden:
-        def solve(self,*args,**kwargs):
-            raise AssertionError("Structural features must not solve a plan")
-    data=dict(booked=c.booked,actual=c.actual,X=np.ones((c.n,77)))
-    ctx=dict(fit=data,held=data,H=h,H_eval=h)
-    train,scaler,draft=five_features(ctx,items,Forbidden(),"train",
-                                    schema="structural")
-    assert draft is None
-    ev,_,draft=five_features(ctx,items,Forbidden(),"eval",
-                              scaler=scaler,schema="structural")
-    assert draft is None
-    np.testing.assert_array_equal(train,ev)
-    np.testing.assert_allclose(train.mean(axis=0),0,atol=1e-11)
+def test_runner_features_fit_and_evaluation():
+    c, items, h = sample()
+    data = dict(booked=c.booked, actual=c.actual, X=np.ones((c.n, 77)))
+    ctx = dict(fit=data, held=data, H=h, H_eval=h, train=items, eval=items)
+    train, held = feature_matrices(ctx)
+    np.testing.assert_array_equal(train, held)
+    assert train.shape == (c.n, 83)
+    np.testing.assert_allclose(train[:, :77], 1.)
+    np.testing.assert_allclose(train[:, 77:].mean(axis=0), 0, atol=1e-11)
 
 
 def test_scaler_is_fit_on_training_only():
@@ -93,16 +79,3 @@ def test_missing_or_overlapping_rows_fail_closed():
     repeated=[("a",c,np.arange(c.n)),("b",c,np.arange(c.n))]
     with pytest.raises(ValueError,match="Overlapping"):
         structural_features(repeated,c.booked,h)
-
-
-def test_only_structural_feature_schema_is_allowed():
-    with pytest.raises(ValueError,match="Only"):
-        feature_names("clean")
-    with pytest.raises(ValueError,match="Only"):
-        booked_plan_features(sample()[1],sample()[0].booked,None,sample()[2],schema="baseline")
-
-def test_structural_features_stay_unaffected_by_planner_assignment():
-    c,items,h=sample()
-    a=booked_plan_features(items,c.booked,None,h,"structural")
-    b=booked_plan_features(items,c.booked,{"toy":[77]*c.n},h,"structural")
-    np.testing.assert_array_equal(a,b)

@@ -10,9 +10,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from .weekly_planner import (
-    CAPACITY, TURNOVER, OVERTIME, Result, _cost, _assignment,
+    CAPACITY, TURNOVER, OVERTIME, _cost, _assignment,
     _feasible_duration, _check_reconstruction,
-    evaluate, loads,
+    evaluate,
 )
 
 
@@ -72,8 +72,16 @@ def conservation_certificate(week, duration):
 
 
 @dataclass
-class ScheduleResult(Result):
+class ScheduleResult:
     """Primary optimization audit trail."""
+    assignment: list | None
+    value: float | None
+    bound: float | None
+    complete: bool
+    status: str
+    seconds: float
+    primary_complete: bool = False
+    primary_seconds: float = 0.
     primary_status: str = ""
     primary_gurobi_seed: int | None = None
     primary_configuration: str = ""
@@ -114,7 +122,7 @@ def solve_week(week, duration, *, seconds=120., threads=1):
     config_seed = None
     complete = False
     try:
-        m.setObjective(_cost(m, x, used, by_room, d, exact=False, name="plan"), GRB.MINIMIZE)
+        m.setObjective(_cost(m, x, used, by_room, d, name="plan"), GRB.MINIMIZE)
         configs = (("default-0",0,0,-1,-1),
                    ("focused-11",11,3,2,2),
                    ("default-41",41,0,-1,-1),
