@@ -1,6 +1,4 @@
 """Evaluate frozen displays under altered actual responses; never refit."""
-from experiments import run as exp
-from experiments import cache as plan_cache
 
 
 def stress_settings(scenarios):
@@ -17,17 +15,3 @@ def stress_settings(scenarios):
                          ("combined", alpha-.2, h/2)]
         yield nominal, settings
 
-
-def stress(ctx, X, args):
-    cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
-    written = False
-    for nominal, settings in stress_settings(args.scenarios):
-        scores, displays = exp.frozen_displays(ctx, X, args, nominal)
-        keep = set(exp.LEARNED) | {"BOOKED", "HINDSIGHT"}
-        scores = {m: d for m,d in scores.items() if m in keep}
-        displays = {m: d for m,d in displays.items() if m in keep}
-        for label, a, actual_h in settings:
-            rows, _, _ = exp.evaluation_rows(ctx, args, nominal, scores, displays,
-                                (a, actual_h), cache, label=label, detailed=False)
-            exp.write_rows(args.out/"stress_component_results.csv", rows, append=written)
-            written = True

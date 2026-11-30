@@ -6,38 +6,35 @@ from experiments.run import METHODS
 
 
 def paired_analysis(weekly, output, bootstrap=False):
-    pivot = weekly.pivot(index="week", columns=["scenario", "method"], values="overtime").sort_index()
-    if pivot.isna().any().any():
-        raise ValueError("Comparisons require the same complete calendar weeks")
-    differences = {}
-    for scenario in weekly.scenario.unique():
-        for method in METHODS[1:]:
-            differences[(scenario, method+" minus BOOKED")] = pivot[scenario,method]-pivot[scenario,"BOOKED"]
-        for method, baseline in [("RESPONSE_AWARE", "ACCURACY_TRAINED"),
-                                 ("DECISION_AWARE", "RESPONSE_AWARE"),
-                                 ("DECISION_AWARE", "ACCURACY_TRAINED")]:
-            differences[(scenario, method+" minus "+baseline)] = pivot[scenario,method]-pivot[scenario,baseline]
-    scenario_table = weekly[["scenario","alpha","h"]].drop_duplicates()
-    for dimension, fixed in [("h","alpha"), ("alpha","h")]:
-        for _, rows in scenario_table.groupby(fixed):
-            ids = rows.sort_values(dimension).scenario.tolist()
-            for first, second in zip(ids[:-1], ids[1:]):
-                for method in METHODS[1:4]:
-                    differences[(f"{second} minus {first}", method)] = pivot[second,method]-pivot[first,method]
+    if "policy" not in weekly:
+        weekly=weekly.assign(policy=weekly.method,tie="T0")
+    differences={}
+    for (scenario,tie), group in weekly.groupby(["scenario","tie"]):
+        pivot=group.pivot(index="week",columns="policy",values="overtime").sort_index()
+        if pivot.isna().any().any():
+            raise ValueError("Comparisons require the same complete calendar weeks")
+        for policy in pivot.columns:
+            if policy!="BOOKED":
+                differences[(scenario,tie,policy+" minus BOOKED")]=pivot[policy]-pivot["BOOKED"]
+        for policy in pivot.columns:
+            if policy.startswith("DA-1"):
+                baseline=policy.replace("DA-1","DA-0",1)
+                if baseline in pivot:
+                    differences[(scenario,tie,policy+" minus "+baseline)]=pivot[policy]-pivot[baseline]
     data = pd.DataFrame(differences)
-    data.columns = pd.MultiIndex.from_tuples(data.columns, names=["scenario","contrast"])
+    data.columns = pd.MultiIndex.from_tuples(data.columns, names=["scenario","tie","contrast"])
     data.index.name = "week"
-    data.stack(level=[0,1]).rename("overtime_difference").reset_index().to_csv(
+    data.stack(level=[0,1,2]).rename("overtime_difference").reset_index().to_csv(
         output/"paired_weekly_differences.csv", index=False)
     rows, months, cumulative = [], [], []
     dates = pd.to_datetime(data.index)
     month = dates.to_period("M")
     for key, values in data.items():
         d = values.to_numpy()
-        scenario, contrast = key
+        scenario, tie, contrast = key
         q25,q75 = np.quantile(d,[.25,.75])
         saving = -d.sum()
-        rows.append(dict(scenario=scenario, contrast=contrast, weeks=len(d),
+        rows.append(dict(scenario=scenario, tie=tie, contrast=contrast, weeks=len(d),
             mean_difference=d.mean(), median_difference=np.median(d),
             q25=q25, q75=q75, improved_share=(d<-1e-8).mean(),
             worsened_share=(d>1e-8).mean(), worst_deterioration=max(0.,d.max()),
@@ -48,10 +45,10 @@ def paired_analysis(weekly, output, bootstrap=False):
         for m in month.unique():
             remaining=d[month!=m]
             if len(remaining):
-                months.append(dict(scenario=scenario, contrast=contrast, omitted_month=str(m),
+                months.append(dict(scenario=scenario, tie=tie, contrast=contrast, omitted_month=str(m),
                                    mean_difference=remaining.mean()))
         for week, total in zip(data.index, np.cumsum(-d)):
-            cumulative.append(dict(scenario=scenario,contrast=contrast,week=week,cumulative_savings=total))
+            cumulative.append(dict(scenario=scenario,tie=tie,contrast=contrast,week=week,cumulative_savings=total))
     pd.DataFrame(rows).to_csv(output/"scenario_contrasts.csv", index=False)
     pd.DataFrame(months).to_csv(output/"leave_one_month_out.csv", index=False)
     pd.DataFrame(cumulative).to_csv(output/"cumulative_savings.csv", index=False)
@@ -65,9 +62,10 @@ def paired_analysis(weekly, output, bootstrap=False):
                 continue
             starts=rng.integers(0,n-length+1,size=(5000,int(np.ceil(n/length))))
             indices=(starts[:,:,None]+np.arange(length)).reshape(5000,-1)[:,:n]
-            values=matrix[indices].mean(axis=1)
-            low,high=np.quantile(values,[.025,.975],axis=0)
-            for (scenario,contrast),lo,hi in zip(data.columns,low,high):
-                intervals.append(dict(scenario=scenario,contrast=contrast,block_length=length,
-                                      low=lo,high=hi))
+            for first in range(0,matrix.shape[1],32):
+                values=matrix[:,first:first+32][indices].mean(axis=1)
+                low,high=np.quantile(values,[.025,.975],axis=0)
+                for (scenario,tie,contrast),lo,hi in zip(data.columns[first:first+32],low,high):
+                    intervals.append(dict(scenario=scenario,tie=tie,contrast=contrast,block_length=length,
+                                          low=lo,high=hi))
         pd.DataFrame(intervals).to_csv(output/"conditional_bootstrap.csv",index=False)

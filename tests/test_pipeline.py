@@ -1,4 +1,4 @@
-"""Small end-to-end synthetic run, including CV, training and reporting."""
+"""Small end-to-end synthetic run, including full-grid training and reporting."""
 import json
 import pickle
 import numpy as np
@@ -47,15 +47,17 @@ def test_one_scenario_complete_training_and_reporting(tmp_path):
     run=tmp_path/"run"
     experiment.main(["--context",str(checkpoint),"--out",str(run),
         "--scenarios","0.5:30","--cores","1","--plan-seconds","10",
-        "--retry-seconds","10","--case-steps","2","--vf-outers","1",
-        "--vf-pdca-steps","2","--cv-outers","1","--cv-pdca-steps","2",
-        "--lambdas","0","--mus","0"])
-    assert (run/"stress_component_results.csv").exists()
-    assert (run/"case_results.csv.gz").exists()
-    assert len(list(run.glob("accuracy/policy.json")))==1
+        "--retry-seconds","10","--vf-outers","1",
+        "--vf-pdca-steps","2",
+        "--at-lambdas","0","--da-lambdas","0","--mus","0","--ties","T0","T1","T2","T3"])
+    assert len(list(run.glob("evaluation/nominal/*/*/*/*/complete.json")))==24
+    assert len(list(run.glob("evaluation/stress/*/*/*/*/complete.json")))==180
+    assert len(list(run.glob("policies/AT_*/policy.json")))==1
+    assert len(list(run.glob("policies/*/*/DA-*/policy.json")))==8
     from analysis.report import report
     output=run/"publication"
     report(run,checkpoint,output)
     assert (run/"main_results.csv").exists()
     assert (output/"numbers.json").exists()
-    assert (output/"figures"/"accuracy_vs_weekly_overtime.svg").exists()
+    assert (output/"figures"/"disturbance_regret_a0.5_h30_T0.svg").exists()
+    assert len(pd.read_csv(run/"main_results.csv"))==24

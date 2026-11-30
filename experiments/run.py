@@ -1,9 +1,12 @@
-"""Train and evaluate the three recommendation policies on the UHN cohort."""
+"""Full factorial retrospective training and evaluation; no validation selection."""
 from __future__ import annotations
 
 import argparse
 import json
 import pickle
+from contextlib import nullcontext
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -11,20 +14,17 @@ import pandas as pd
 
 from experiments import cache as plan_cache
 from experiments.config import DEFAULT_CONTEXT, configure_model
-from surgery.learning import (lad_start, DCObjective, ResponseDC, accuracy_display,
-                              perfect_display, response, pdca, mm_vf)
+from surgery.learning import lad_start, ResponseDC, accuracy_display, perfect_display, response, mm_vf
 from surgery.costs import C_OVER, C_UNDER, KAPPA
 from surgery.features import structural_features, standardize_features
 from surgery.schedule import CAPACITY, evaluate, loads
+from surgery.solver import TIE_RULES, invariant
 
-METHODS = ("BOOKED", "ACCURACY_TRAINED", "RESPONSE_AWARE", "DECISION_AWARE",
-           "PERFECT_ADVICE", "HINDSIGHT")
-METHOD_NAMES = dict(zip(METHODS, ("Booked", "Accuracy-trained", "Response-aware",
-                                 "Decision-aware", "Perfect advice", "Hindsight")))
+METHODS = ("BOOKED", "ACCURACY_TRAINED", "DA-0", "DA-1", "PERFECT_ADVICE", "HINDSIGHT")
+METHOD_NAMES = dict(zip(METHODS, ("Booked", "Accuracy-trained", "DA-0", "DA-1", "Perfect advice", "Hindsight")))
 LEARNED = METHODS[1:4]
 DEFAULT_SCENARIOS = [(0.3, 15), (0.5, 20), (0.5, 30), (0.5, 60), (0.5, 90),
                      (0.8, 20), (0.8, 30), (0.8, 45), (0.8, 60), (0.8, 90)]
-TUNING_SCENARIO = (.8, 60.)
 save = plan_cache.save
 
 
@@ -34,82 +34,74 @@ def scenario_id(alpha, h):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--stage", choices=["all", "cv", "train", "evaluate", "stress"], default="all")
+    p.add_argument("--stage", choices=["all", "train", "evaluate", "stress"], default="all")
     p.add_argument("--context", type=Path, default=DEFAULT_CONTEXT)
-    p.add_argument("--out", type=Path, default=Path("artifacts/paper_v2"))
+    p.add_argument("--out", type=Path, default=Path("artifacts/paper_v3"))
     p.add_argument("--cores", type=int, default=15)
     p.add_argument("--plan-seconds", type=float, default=300)
     p.add_argument("--retry-seconds", type=float, default=900)
-    p.add_argument("--extra-retry-seconds", nargs="+", type=float, default=[],
-                   help="Additional increasing time limits for unresolved evaluation components only")
-    p.add_argument("--case-steps", type=int, default=200)
+    p.add_argument("--extra-retry-seconds", nargs="+", type=float, default=[])
     p.add_argument("--vf-outers", type=int, default=30)
     p.add_argument("--vf-pdca-steps", type=int, default=50)
-    p.add_argument("--cv-outers", type=int, default=6)
-    p.add_argument("--cv-pdca-steps", type=int, default=20)
     p.add_argument("--radius", type=float, default=100.)
-    p.add_argument("--lambdas", nargs="+", type=float, default=[0., .1, .3, 1., 3., 10.])
-    p.add_argument("--mus", nargs="+", type=float, default=[0., .125, .5, 2., 8.])
-    p.add_argument("--scenarios", nargs="+", help="Optional alpha:h pairs for a development run")
+    p.add_argument("--at-lambdas", nargs="+", type=float, default=[.05,.1,.5,1.,5.])
+    p.add_argument("--da-lambdas", nargs="+", type=float, default=[.05,.1,.5,1.])
+    p.add_argument("--mus", nargs="+", type=float, default=[0.,.125,.5,2.])
+    p.add_argument("--ties", nargs="+", choices=TIE_RULES, default=list(TIE_RULES))
+    p.add_argument("--secondary-seconds", type=float, default=.1)
+    p.add_argument("--scenarios", nargs="+", help="Optional alpha:h pairs for development")
     a = p.parse_args(argv)
-    a.scenarios = (DEFAULT_SCENARIOS if a.scenarios is None else
-                   [tuple(map(float, s.split(":"))) for s in a.scenarios])
-    if (any(len(s) != 2 or not 0 < s[0] < 1 or s[1] <= 0 for s in a.scenarios)
-            or len(set(a.scenarios)) != len(a.scenarios)
-            or any(v < 0 or not np.isfinite(v) for v in a.lambdas + a.mus)
-            or min(a.cores, a.case_steps, a.vf_outers, a.vf_pdca_steps,
-                   a.cv_outers, a.cv_pdca_steps, a.radius, a.plan_seconds) <= 0
-            or a.retry_seconds < a.plan_seconds):
+    a.scenarios = DEFAULT_SCENARIOS if a.scenarios is None else [tuple(map(float,s.split(":"))) for s in a.scenarios]
+    if (any(len(s)!=2 or not 0<s[0]<1 or not np.isfinite(s[1]) or s[1]<=0 for s in a.scenarios)
+            or len(set(a.scenarios))!=len(a.scenarios)
+            or any(not np.isfinite(v) or v<0 for v in a.at_lambdas+a.da_lambdas+a.mus)
+            or any(len(set(v))!=len(v) for v in (a.at_lambdas,a.da_lambdas,a.mus,a.ties))
+            or min(a.cores,a.vf_outers,a.vf_pdca_steps,a.radius,a.plan_seconds,a.secondary_seconds)<=0
+            or not all(np.isfinite(v) for v in (a.radius,a.plan_seconds,a.retry_seconds,a.secondary_seconds))
+            or a.retry_seconds<a.plan_seconds):
         p.error("Invalid experimental configuration")
-    if a.extra_retry_seconds and (a.stage not in ("evaluate", "stress") or
-            any(not np.isfinite(v) for v in a.extra_retry_seconds) or
-            any(y <= x for x, y in zip([a.retry_seconds] + a.extra_retry_seconds,
-                                       a.extra_retry_seconds))):
-        p.error("Extra retries must be increasing, above --retry-seconds, for evaluate or stress")
+    if (a.extra_retry_seconds and (any(not np.isfinite(v) for v in a.extra_retry_seconds)
+            or any(y<=x for x,y in zip([a.retry_seconds]+a.extra_retry_seconds,a.extra_retry_seconds)))):
+        p.error("Extra retry limits must increase above --retry-seconds")
     return a
 
 
 def prepare_output(args):
-    spec = {k: v for k, v in vars(args).items() if k not in ("stage", "context", "out", "extra_retry_seconds")}
+    spec = {k:v for k,v in vars(args).items() if k not in ("stage","context","out","extra_retry_seconds","cores","executor")}
     spec["scenarios"] = [list(s) for s in args.scenarios]
-    spec.update(schema="paper_v2", context_sha256=plan_cache.sha(args.context.read_bytes()),
-                costs=[C_UNDER, C_OVER], tuning_scenario=list(TUNING_SCENARIO),
-                rho=1, normalization="week", minimum_display=1)
-    path = args.out / "experiment_contract.json"
-    if path.exists():
-        old = json.loads(path.read_text())
-        protocol = old.pop("evaluation_planner", None)
-        tuning = old.pop("tuning_planner", None)
-        if old != spec:
-            raise ValueError("Experiment settings changed; use a new output directory")
-        if protocol is None:
-            if args.stage not in ("evaluate", "stress"):
-                raise ValueError("Existing hash-era run: resume evaluate/stress, or use a fresh directory")
-            required = [args.out/"selected_hyperparameters.json", args.out/"accuracy"/"policy.json"]
-            required += [policy_root(args, scenario, method)/"policy.json"
-                         for scenario in args.scenarios for method in LEARNED[1:]]
-            if not all(p.is_file() for p in required):
-                raise ValueError("Migration requires completed tuning and all final policies")
-            archive = args.out/"archive_hash_evaluation"
-            archive.mkdir(exist_ok=True)
-            save(archive/"experiment_contract.json", old)
-            for name in ("component_results.csv", "block_results.csv.gz", "case_results.csv.gz",
-                         "stress_component_results.csv", "main_results.csv", "weekly_results.csv",
-                         "hospital_results.csv", "scenario_contrasts.csv", "stress_weekly.csv",
-                         "stress_summary.csv", "publication", "publication_main"):
-                source = args.out/name
-                if source.exists():
-                    source.rename(archive/name)
-            tuning = "hash"
-            print("Archived old evaluation; reusing frozen policies and selected hyperparameters", flush=True)
-        elif protocol != "primary_only" or tuning not in ("hash", "primary_only"):
-            raise ValueError("Unknown evaluation/tuning protocol")
-        if tuning == "hash" and args.stage not in ("evaluate", "stress"):
-            raise ValueError("Migrated run has frozen hash-era tuning; use a fresh directory to retune")
-    else:
-        tuning = "primary_only"
-    spec.update(evaluation_planner="primary_only", tuning_planner=tuning)
-    save(path, spec)
+    spec.update(schema="paper_v3", context_sha256=plan_cache.sha(args.context.read_bytes()),
+                costs=[C_UNDER,C_OVER], rho=1, normalization="week", minimum_display=1,
+                initialization="AT with same lambda", validation="none")
+    path = args.out/"experiment_contract.json"
+    if path.exists() and json.loads(path.read_text()) != spec:
+        raise ValueError("Experiment settings changed; use a new output directory")
+    save(path,spec)
+
+
+def policy_id(method, lam=None, mu=None):
+    if method == "ACCURACY_TRAINED":
+        return f"AT_l{lam:g}"
+    if method in ("DA-0","DA-1"):
+        return f"{method}_l{lam:g}_m{mu:g}"
+    return method
+
+
+def configurations(args):
+    yield "BOOKED", None, None
+    for lam in args.at_lambdas:
+        yield "ACCURACY_TRAINED", lam, None
+    for method in ("DA-0","DA-1"):
+        for lam in args.da_lambdas:
+            for mu in args.mus:
+                yield method, lam, mu
+    yield "PERFECT_ADVICE", None, None
+    yield "HINDSIGHT", None, None
+
+
+def planner(args, tie="T0", seconds=None):
+    return plan_cache.PlannerCache(args.out,args.cores,
+        args.plan_seconds if seconds is None else seconds,tie,
+        args.secondary_seconds,getattr(args,"executor",None))
 
 
 def feature_matrices(ctx):
@@ -140,66 +132,70 @@ def fit_accuracy(ctx, X, lam, args, root):
     return w
 
 
-def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cv=False,
-               training_hindsight=None):
-    path = root / "policy.json"
+def policy_root(args, scenario, method, lam, mu=None, tie="T0"):
+    pid = policy_id(method,lam,mu)
+    if method == "ACCURACY_TRAINED":
+        return args.out/"policies"/pid
+    return args.out/"policies"/scenario_id(*scenario)/tie/pid
+
+
+def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cache, hindsight):
+    path = root/"policy.json"
     if path.exists():
-        return np.asarray(json.loads(path.read_text())["weights"], float)
+        return np.asarray(json.loads(path.read_text())["weights"],float)
     data = ctx["fit"]
     b, actual = data["booked"], data["actual"]
-    mapping = ResponseDC(b, *scenario)
-    if method == "RESPONSE_AWARE":
-        objective = DCObjective(b, X, np.zeros_like(b), mapping, mode="POST",
-                                actual=actual, weeks=week_count(ctx["train"]),
-                                lam=lam, accuracy_mu=mu)
-        result = pdca(objective, start, radius=args.radius, outer=args.case_steps)
-        w = np.asarray(result["weights"], float)
-        save(root / "training.json", result)
-    elif method == "DECISION_AWARE":
-        cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
-        def oracle(items, durations, k):
-            return cache.solve(items, durations, f"{root.name}_mm{k}")
-        result = mm_vf(ctx["train"], b, X, mapping, actual, start=start, root=root,
-                       lam=lam, accuracy_mu=mu, radius=args.radius,
-                       iterations=args.cv_outers if cv else args.vf_outers,
-                       pdca_steps=args.cv_pdca_steps if cv else args.vf_pdca_steps,
-                       solve_plans=oracle)
-        w = np.asarray(result["theta"], float)
-        if not cv:
-            reviewed = mapping.reviewed(X @ w)
-            plans = oracle(ctx["train"], reviewed, "final")
-            error = actual - reviewed
-            shown_error = actual - b - mapping.display(X @ w)
-            planned = sum(evaluate(c, plans[key]["assignment"], reviewed[rows])["overtime"]
-                          for key, c, rows in ctx["train"])
-            realized = sum(evaluate(c, plans[key]["assignment"], c.actual)["overtime"]
-                           for key, c, _ in ctx["train"])
-            gap = sum(max(0., plans[key]["cost"] - plans[key]["bound"])
-                      for key, _, _ in ctx["train"])
-            weeks = week_count(ctx["train"])
-            under = float(np.maximum(error, 0).sum())
-            final = dict(weights=w.tolist(), planned_overtime=planned,
-                         realized_overtime=realized, underestimation=under,
-                         overestimation=float(np.maximum(-error, 0).sum()),
-                         displayed_mae=float(np.abs(shown_error).mean()),
-                         post_review_mae=float(np.abs(error).mean()),
-                         lambda_penalty=float(lam*np.abs(w[1:]).sum()),
-                         mu_penalty=float(mu*np.abs(shown_error).sum()/weeks),
-                         certified_planner_gap=gap/(KAPPA*weeks),
-                         surrogate_upper_per_week=(planned+under)/weeks)
-            final["penalized_objective_upper"] = (final["surrogate_upper_per_week"]
-                + final["lambda_penalty"] + final["mu_penalty"])
-            result["final"] = final
-            if training_hindsight is not None:
-                for row in result["history"] + [final]:
-                    row["realized_regret"] = row["realized_overtime"] - training_hindsight
-                    row["regret_bound"] = (row["planned_overtime"]
-                                           + row["underestimation"] - training_hindsight)
-            save(root / "training.json", result)
-    else:
-        raise ValueError(method)
-    save(path, dict(weights=w.tolist(), lam=lam, mu=mu, status=result["status"],
-                    features=X.shape[1]))
+    mapping = ResponseDC(b,*scenario)
+    active_items = [item for item in ctx["train"] if method=="DA-0" or not invariant(item[1])]
+    def oracle(items,durations,k):
+        return cache.solve(items,durations,f"{root.parent.name}/{root.name}_mm{k}")
+    result = mm_vf(ctx["train"],b,X,mapping,actual,start=start,root=root,lam=lam,
+                   accuracy_mu=mu,radius=args.radius,iterations=args.vf_outers,
+                   pdca_steps=args.vf_pdca_steps,solve_plans=oracle,
+                   exclude_invariant=(method=="DA-1"))
+    w = np.asarray(result["theta"],float)
+    reviewed = mapping.reviewed(X @ w)
+    displayed = mapping.display(X @ w)
+    plans = oracle(active_items,reviewed,"final") if active_items else {}
+    error = actual-reviewed
+    active = np.zeros(len(b),bool)
+    planned = realized = full_planned = full_realized = gap = 0.
+    for key,c,rows in ctx["train"]:
+        plan = plans.get(key)
+        z = plan["assignment"] if plan is not None else c.original
+        p = evaluate(c,z,reviewed[rows])["overtime"]
+        a = evaluate(c,z,c.actual)["overtime"]
+        full_planned += p
+        full_realized += a
+        if plan is not None:
+            active[rows] = True
+            planned += p
+            realized += a
+            gap += max(0.,plan["cost"]-plan["bound"])
+    weeks = week_count(ctx["train"])
+    active_oracle = sum(hindsight[key] for key,_,_ in active_items)
+    under = float(np.maximum(error[active],0).sum())
+    final = dict(weights=w.tolist(), planned_overtime=planned, realized_overtime=realized,
+        all_planned_overtime=full_planned, all_realized_overtime=full_realized,
+        underestimation=under, all_underestimation=float(np.maximum(error,0).sum()),
+        overestimation=float(np.maximum(-error,0).sum()),
+        displayed_mae=float(np.abs(actual-b-displayed).mean()),
+        post_review_mae=float(np.abs(error).mean()),
+        displayed_disturbance=float(np.abs(displayed).mean()),
+        implemented_disturbance=float(np.abs(reviewed-b).mean()),
+        lambda_penalty=float(lam*np.abs(w[1:]).sum()),
+        mu_penalty=float(mu*np.abs(actual-b-displayed).sum()/weeks),
+        certified_planner_gap=gap/(KAPPA*weeks),
+        surrogate_upper_per_week=(planned+under)/weeks,
+        active_cases=int(active.sum()), active_components=len(active_items))
+    final["penalized_objective_upper"] = final["surrogate_upper_per_week"]+final["lambda_penalty"]+final["mu_penalty"]
+    for row in result["history"]+[final]:
+        row["realized_regret"] = row["realized_overtime"]-active_oracle
+        row["regret_bound"] = row["planned_overtime"]+row["underestimation"]-active_oracle
+    result["final"] = final
+    save(root/"training.json",result)
+    save(path,dict(weights=w.tolist(),lam=lam,mu=mu,method=method,
+                   tie=cache.tie,status=result["status"],features=X.shape[1]))
     return w
 
 
@@ -211,7 +207,7 @@ def solve_with_retry(cache, items, durations, tag, args):
         unresolved = [(key, c, rows) for key, c, rows in items if not plans[key]["complete"]]
         if not unresolved:
             break
-        retry = plan_cache.PlannerCache(args.out, args.cores, seconds)
+        retry = planner(args, getattr(cache,"tie","T0"), seconds)
         plans.update(retry.solve(unresolved, durations, f"{tag}_retry_{seconds:g}s"))
     failed = [key for key, _, _ in items if not plans[key]["complete"]]
     if failed:
@@ -222,61 +218,65 @@ def solve_with_retry(cache, items, durations, tag, args):
     return plans
 
 
-def accuracy_weights(args):
-    return np.asarray(json.loads((args.out/"accuracy"/"policy.json").read_text())["weights"])
-
-
-def policy_root(args, scenario, method):
-    return args.out / "scenarios" / scenario_id(*scenario) / method
-
-
-def train_all(ctx, X, args, selected):
-    at = fit_accuracy(ctx, X, selected["ACCURACY_TRAINED"]["lam"], args, args.out/"accuracy")
-    cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
+def train_all(ctx,X,args):
+    # AT does not depend on surgeon response or the scheduler. A matched-lambda
+    # LAD initialization is shared by both DA variants and every tie rule.
+    at = {lam:fit_accuracy(ctx,X,lam,args,policy_root(args,None,"ACCURACY_TRAINED",lam))
+          for lam in sorted(set(args.at_lambdas+args.da_lambdas))}
+    base = planner(args)
     actual = ctx["fit"]["actual"]
-    plans = solve_with_retry(cache, ctx["train"], actual, "training_hindsight", args)
-    hindsight = sum(evaluate(c, plans[key]["assignment"], c.actual)["overtime"]
-                    for key, c, _ in ctx["train"])
+    plans = solve_with_retry(base,ctx["train"],actual,"training_hindsight",args)
+    hindsight = {key:evaluate(c,plans[key]["assignment"],c.actual)["overtime"]
+                 for key,c,_ in ctx["train"]}
     for scenario in args.scenarios:
-        for method in LEARNED[1:]:
-            hp = selected[method]
-            fit_policy(ctx, X, method, scenario, hp["lam"], hp["mu"], at, args,
-                       policy_root(args, scenario, method), training_hindsight=hindsight)
+        for tie in args.ties:
+            cache = planner(args,tie)
+            for method,lam,mu in configurations(args):
+                if method in ("DA-0","DA-1"):
+                    root = policy_root(args,scenario,method,lam,mu,tie)
+                    print(f"Training {scenario_id(*scenario)}/{tie}/{root.name}",flush=True)
+                    fit_policy(ctx,X,method,scenario,lam,mu,at[lam],args,root,cache,hindsight)
 
 
-def frozen_displays(ctx, X, args, scenario):
-    b, actual = ctx["held"]["booked"], ctx["held"]["actual"]
-    nominal = ResponseDC(b, *scenario)
-    scores = {"ACCURACY_TRAINED": X @ accuracy_weights(args)}
-    for method in LEARNED[1:]:
-        w = np.asarray(json.loads((policy_root(args, scenario, method)/
-                                    "policy.json").read_text())["weights"])
-        scores[method] = X @ w
-    displays = {method: nominal.display(scores[method]) for method in LEARNED[1:]}
-    displays["ACCURACY_TRAINED"] = accuracy_display(b, scores["ACCURACY_TRAINED"])
-    scores["PERFECT_ADVICE"] = (actual-b)/scenario[0]
-    displays["PERFECT_ADVICE"] = perfect_display(b, actual, *scenario)
-    scores["BOOKED"] = displays["BOOKED"] = np.zeros_like(b)
-    scores["HINDSIGHT"] = displays["HINDSIGHT"] = actual-b
-    return scores, displays
+def frozen_display(ctx,X,args,scenario,method,lam,mu,tie):
+    b,actual = ctx["held"]["booked"],ctx["held"]["actual"]
+    if method=="BOOKED":
+        raw = shown = np.zeros_like(b)
+    elif method=="HINDSIGHT":
+        raw = shown = actual-b
+    elif method=="PERFECT_ADVICE":
+        raw = (actual-b)/scenario[0]
+        shown = perfect_display(b,actual,*scenario)
+    else:
+        path = policy_root(args,scenario,method,lam,mu,tie)/"policy.json"
+        raw = X @ np.asarray(json.loads(path.read_text())["weights"],float)
+        shown = (accuracy_display(b,raw) if method=="ACCURACY_TRAINED"
+                 else ResponseDC(b,*scenario).display(raw))
+    return raw,shown
 
 
 def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cache,
-                    label="nominal", detailed=True):
+                    label="nominal", detailed=True, reference_plans=None, metadata=None):
     alpha, h = actual_response
     b, actual = ctx["held"]["booked"], ctx["held"]["actual"]
     sid = scenario_id(*scenario)
     items = ctx["eval"]
     durations = {m: b+response(d, alpha, h) for m, d in displays.items()}
-    durations["HINDSIGHT"] = actual
-    plans = {m: solve_with_retry(cache, items, d, f"{sid}_{label}_{m}", args)
-             for m, d in durations.items()}
+    if "HINDSIGHT" in durations:
+        durations["HINDSIGHT"] = actual
+    plans = dict(reference_plans or {})
+    for m,d in durations.items():
+        if m not in plans:
+            plans[m] = solve_with_retry(cache,items,d,f"{sid}_{label}_{m}",args)
     components, blocks, cases = [], [], []
     frame = ctx.get("evaluation_frame")
     procedures = frame.procedure.astype(str).to_numpy() if frame is not None else None
     for key, c, rows in items:
         booked_z = np.asarray(plans["BOOKED"][key]["assignment"])
-        hindsight = evaluate(c, plans["HINDSIGHT"][key]["assignment"], c.actual)["overtime"]
+        oracle = plans["HINDSIGHT"][key]
+        constant = C_UNDER*(c.k*CAPACITY-float(c.actual.sum()))
+        hindsight = max(0.,(oracle.get("primary_cost",oracle.get("cost",evaluate(c,oracle["assignment"],c.actual)["cost"]))-constant)/KAPPA)
+        hindsight_lower = max(0.,(oracle["bound"]-constant)/KAPPA)
         for m, d in durations.items():
             plan = plans[m][key]
             z = np.asarray(plan["assignment"], int)
@@ -301,7 +301,7 @@ def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cach
                 raise AssertionError("Surrogate decomposition mismatch")
             common = dict(scenario=sid, alpha=scenario[0], h=scenario[1], stress=label,
                           actual_alpha=alpha, actual_h=h, method=m,
-                          component=key, group=c.group, week=str(c.monday))
+                          component=key, group=c.group, week=str(c.monday), **(metadata or {}))
             size = np.abs(displays[m][rows])
             adopted = np.abs(p-b[rows])
             regime = np.where(size <= 1e-8, "no_advice",
@@ -322,17 +322,29 @@ def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cach
                 abs_block_error=float(np.abs(block_error).sum()),
                 cancellation=cancellation, slack_absorption=slack, loss_bound=bound,
                 loss_bound_lower=plan["bound"]+C_OVER*under+C_UNDER*over,
+                invariant=invariant(c),
                 overtime_regret=realized["overtime"]-hindsight,
-                regret_bound=planned["overtime"]+under-hindsight,
+                refined_regret_bound=0. if invariant(c) else planned["overtime"]+under-hindsight_lower,
+                hindsight_overtime=hindsight, hindsight_overtime_lower=hindsight_lower,
+                regret_bound=planned["overtime"]+under-hindsight_lower,
                 moved_cases=int((z != booked_z).sum()),
                 shortened=int((p < c.booked-1e-8).sum()),
                 displayed_correction=float(displays[m][rows].sum()),
+                absolute_displayed_correction=float(size.sum()),
+                absolute_implemented_correction=float(adopted.sum()),
                 implemented_correction=float((p-c.booked).sum()),
                 accepted_cases=int((regime=="acceptance").sum()),
                 decay_cases=int((regime=="decay").sum()),
                 discarded_cases=int((regime=="discard").sum()),
                 complete=plan["complete"], solver_bound=plan["bound"], status=plan["status"],
-                solver_seconds=plan.get("seconds")))
+                solver_seconds=plan.get("seconds"),
+                primary_cost=plan.get("primary_cost",planned["cost"]),
+                primary_configuration=plan.get("primary_configuration"),
+                secondary_seconds=plan.get("secondary_seconds",0.),
+                secondary_status=plan.get("secondary_status","NONE"),
+                secondary_before=plan.get("secondary_before"), secondary_after=plan.get("secondary_after"),
+                secondary_accepted=plan.get("secondary_accepted",False),
+                primary_cost_increase=plan.get("primary_cost_increase",0.)))
             if not detailed:
                 continue
             booked_load = loads(c, z, c.booked)
@@ -347,7 +359,7 @@ def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cach
                     realized_idle=max(0., CAPACITY-real_load[k])))
             for i, pos in enumerate(rows):
                 lo = max(-scenario[1], 1.-b[pos])
-                bounded = m in ("RESPONSE_AWARE", "DECISION_AWARE", "PERFECT_ADVICE")
+                bounded = m in ("DA-0", "DA-1", "PERFECT_ADVICE")
                 cases.append(dict(**common, case_id=int(c.case_ids[i]),
                     surgeon=c.surgeon_ids[int(c.surgeon[i])],
                     procedure=procedures[pos] if procedures is not None else "",
@@ -362,25 +374,48 @@ def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cach
                     positive_floor=bool(abs(shown[i]-1.)<1e-8), regime=regime[i],
                     effective_adoption=float((p[i]-b[pos])/displays[m][pos])
                         if size[i]>1e-8 and m!="HINDSIGHT" else None,
+                    eligible_blocks=";".join(map(str,c.allowed[int(c.surgeon[i])])),
                     block=int(z[i]), booked_block=int(booked_z[i]),
                     original_block=int(c.original[i]), moved=bool(z[i]!=booked_z[i])))
     return components, blocks, cases
 
 
-def write_rows(path, rows, append=False):
-    if rows:
-        pd.DataFrame(rows).to_csv(path, index=False, mode="a" if append else "w",
-                                  header=not append)
+def result_root(args,scenario,tie,method,lam,mu,label="nominal"):
+    return args.out/"evaluation"/("nominal" if label=="nominal" else "stress")/scenario_id(*scenario)/label/tie/policy_id(method,lam,mu)
 
 
-def evaluate_all(ctx, X, args):
-    cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
-    for j, scenario in enumerate(args.scenarios):
-        scores, displays = frozen_displays(ctx, X, args, scenario)
-        rows = evaluation_rows(ctx, args, scenario, scores, displays, scenario, cache)
-        for file, records in zip(("component_results.csv", "block_results.csv.gz",
-                                  "case_results.csv.gz"), rows):
-            write_rows(args.out/file, records, append=j>0)
+def evaluation_settings(args,stress=False):
+    if stress:
+        from experiments.stress import stress_settings
+        yield from stress_settings(args.scenarios)
+    else:
+        for scenario in args.scenarios:
+            yield scenario,[("nominal",*scenario)]
+
+
+def evaluate_all(ctx,X,args,stress=False):
+    b,actual = ctx["held"]["booked"],ctx["held"]["actual"]
+    for tie in args.ties:
+        cache = planner(args,tie)
+        references = {m:solve_with_retry(cache,ctx["eval"],d,m,args)
+                      for m,d in (("BOOKED",b),("HINDSIGHT",actual))}
+        for scenario,settings in evaluation_settings(args,stress):
+            for method,lam,mu in configurations(args):
+                if stress and method=="PERFECT_ADVICE":
+                    continue
+                raw,shown = frozen_display(ctx,X,args,scenario,method,lam,mu,tie)
+                for label,a,h in settings:
+                    root = result_root(args,scenario,tie,method,lam,mu,label)
+                    if (root/"complete.json").exists():
+                        continue
+                    meta = dict(tie=tie,policy=policy_id(method,lam,mu),lam=lam,mu=mu)
+                    rows = evaluation_rows(ctx,args,scenario,{method:raw},{method:shown},
+                            (a,h),cache,label=label,reference_plans=references,metadata=meta)
+                    root.mkdir(parents=True,exist_ok=True)
+                    for file,records in zip(("components.csv.gz","blocks.csv.gz","cases.csv.gz"),rows):
+                        pd.DataFrame(records).to_csv(root/file,index=False)
+                    save(root/"complete.json",dict(**meta,scenario=scenario_id(*scenario),stress=label,
+                                                   components=len(rows[0]),blocks=len(rows[1]),cases=len(rows[2])))
 
 
 def main(argv=None):
@@ -390,19 +425,18 @@ def main(argv=None):
     with args.context.open("rb") as stream:
         ctx = pickle.load(stream)
     if ctx["metadata"].get("schema") != "paper_v2":
-        raise ValueError("Prepare a fresh paper_v2 context")
-    X, held = feature_matrices(ctx)
-    if args.stage in ("all", "cv"):
-        from experiments.tune import tune
-        tune(ctx, args)
-    if args.stage in ("all", "train"):
-        selected = json.loads((args.out/"selected_hyperparameters.json").read_text())
-        train_all(ctx, X, args, selected)
-    if args.stage in ("all", "evaluate"):
-        evaluate_all(ctx, held, args)
-    if args.stage in ("all", "stress"):
-        from experiments.stress import stress
-        stress(ctx, held, args)
+        raise ValueError("Prepare a paper_v2 context")
+    X,held = feature_matrices(ctx)
+    pool = (ProcessPoolExecutor(max_workers=args.cores,mp_context=get_context("spawn"))
+            if args.cores>1 else nullcontext(None))
+    with pool as executor:
+        args.executor = executor
+        if args.stage in ("all","train"):
+            train_all(ctx,X,args)
+        if args.stage in ("all","evaluate"):
+            evaluate_all(ctx,held,args)
+        if args.stage in ("all","stress"):
+            evaluate_all(ctx,held,args,stress=True)
 
 
 if __name__ == "__main__":

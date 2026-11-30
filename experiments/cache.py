@@ -10,6 +10,7 @@ import numpy as np
 from surgery import schedule
 from surgery.schedule import evaluate, loads
 from surgery.costs import C_OVER, C_UNDER
+from surgery.solver import invariant
 
 def save(path,obj):
     path=Path(path)
@@ -50,16 +51,30 @@ def _plan_job(job):
                     empty_roster_rooms=int(np.sum(room_loads==0.)))
 
 
+def _tie_job(job):
+    key, c, d, primary, rule, seconds = job
+    from surgery.solver import break_tie
+    return key, break_tie(c, d, primary, rule, seconds)
+
+
 class PlannerCache:
     """One source-of-truth weekly planner, with feasible timeout handling."""
 
-    def __init__(self,root,cores,seconds):
+    def __init__(self,root,cores,seconds, tie="T0", secondary_seconds=.1, executor=None):
         self.root=Path(root)/"plans_primary"
         self.cores=max(1,int(cores))
         self.seconds=float(seconds)
+        self.tie, self.secondary_seconds, self.executor = tie, secondary_seconds, executor
 
     def solve(self,items,durations,tag):
-        dest=self.root
+        primary = self._solve(items, durations, tag, None)
+        if self.tie == "T0":
+            return primary
+        return self._solve(items, durations, tag+"_"+self.tie, primary)
+
+    def _solve(self, items, durations, tag, primary):
+        dest=self.root if primary is None else self.root.parent/"plans_secondary"
+        worker = _plan_job if primary is None else _tie_job
         print(f"Planning {tag}", flush=True)
         dest.mkdir(parents=True,exist_ok=True)
         results={};pending=[]
@@ -69,6 +84,12 @@ class PlannerCache:
                 c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
                 self.seconds, "paper_v2_primary", C_OVER, C_UNDER,
                 schedule.TURNOVER, schedule.RELAX_REQUIRED_DAYS))
+            if primary is not None:
+                base = primary[key]
+                if not base["complete"] or invariant(c):
+                    results[key] = dict(base, secondary_status="INVARIANT" if base["complete"] else "PRIMARY_UNRESOLVED")
+                    continue
+                structure += repr((self.tie, self.secondary_seconds, base["assignment"], base["cost"], base["bound"]))
             signature = sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
             path = dest / (signature + ".json")
 
@@ -77,7 +98,8 @@ class PlannerCache:
                 if entry.get("signature")==signature:
                     results[key]=entry["result"]
                     continue
-            pending.append(((key,c,d,self.seconds),path,signature))
+            job = (key,c,d,self.seconds) if primary is None else (key,c,d,primary[key],self.tie,self.secondary_seconds)
+            pending.append((job,path,signature))
         print(tag,":",len(results),"cached,",len(pending),"to solve",flush=True)
         started=time.perf_counter()
         done=0
@@ -92,14 +114,19 @@ class PlannerCache:
                       f"({time.perf_counter()-started:.1f}s)",flush=True)
         if pending and self.cores==1:
             for job,path,sig in pending:
-                record(_plan_job(job), path, sig)
+                record(worker(job), path, sig)
         elif pending:
-            with ProcessPoolExecutor(max_workers=self.cores,
-                    mp_context=get_context("spawn")) as pool:
-                futures={pool.submit(_plan_job,job):(path,sig)
+            def submit(pool):
+                futures={pool.submit(worker,job):(path,sig)
                          for job,path,sig in pending}
                 for future in as_completed(futures):
                     record(future.result(), *futures[future])
+            if self.executor is not None:
+                submit(self.executor)
+            else:
+                with ProcessPoolExecutor(max_workers=self.cores,
+                        mp_context=get_context("spawn")) as pool:
+                    submit(pool)
         coverage=sum(v["complete"] for v in results.values())
         print(tag,": certified",coverage,"/",len(items),flush=True)
         return results

@@ -170,3 +170,94 @@ def solve_week(week, duration, *, seconds=120., threads=1):
                               primary_configuration=config_name, primary_attempts=tuple(attempts))
     finally:
         m.dispose()
+
+
+TIE_RULES = ("T0", "T1", "T2", "T3")
+
+
+def invariant(week):
+    """Every case has one eligible room: the assignment cannot change."""
+    return all(len(week.allowed[int(s)]) == 1 for s in week.surgeon)
+
+
+def break_tie(week, duration, primary, rule, seconds):
+    """Time-limited secondary solve; retain the certified primary incumbent on failure.
+
+    The returned primary bound is unchanged. The secondary optimum is not required.
+    Actual durations are never used.
+    """
+    import hashlib
+    import gurobipy as gp
+    from gurobipy import GRB
+    if rule not in TIE_RULES[1:] or seconds <= 0:
+        raise ValueError("Invalid secondary rule or budget")
+    started = time.monotonic()
+    d = _feasible_duration(week, duration)
+    original = primary["assignment"]
+    tolerance = min(1e-6, 1e-9 * max(1., abs(primary["cost"])))
+    weights = {(i,j): int.from_bytes(hashlib.sha256(
+        f"{int(week.case_ids[i])}:{j}".encode()).digest()[:4], "big") / 2**32
+        for i in range(week.n) for j in week.allowed[int(week.surgeon[i])]} if rule == "T1" else {}
+    def score(z):
+        if rule == "T1":
+            return sum(weights[i,j] for i,j in enumerate(z))
+        from .schedule import loads
+        load = loads(week, z, d)
+        return float(load.max() if rule == "T2" else load @ load)
+
+    before = score(original)
+    result = dict(primary, tie=rule, primary_cost=primary["cost"], secondary_before=before,
+                  secondary_after=before, secondary_status="SKIPPED",
+                  secondary_seconds=0., secondary_accepted=False,
+                  primary_cost_increase=0.)
+    if not primary["complete"] or invariant(week):
+        return result
+    m = None
+    try:
+        m,x,used,by_room = _model(week, seconds, 1)
+        cost = _cost(m,x,used,by_room,d,name="plan")
+        m.addConstr(cost <= primary["cost"] + tolerance)
+        for i in range(week.n):
+            for j in week.allowed[int(week.surgeon[i])]:
+                x[i,j].Start = float(j == original[i])
+        for j in range(week.k):
+            used[j].Start = float(j in original)
+        if rule == "T1":
+            objective = gp.quicksum(weights[i,j]*x[i,j] for i,j in weights)
+        else:
+            load = [gp.quicksum((float(d[i])+TURNOVER)*x[i,j] for i in cases)
+                    - TURNOVER*used[j] for j,cases in enumerate(by_room)]
+            if rule == "T2":
+                objective = m.addVar(lb=0., name="peak")
+                for v in load:
+                    m.addConstr(objective >= v)
+            else:
+                objective = gp.quicksum(v*v for v in load)
+        m.setObjective(objective, GRB.MINIMIZE)
+        remaining = seconds - (time.monotonic()-started)
+        if remaining > 0.001:
+            m.Params.TimeLimit = remaining
+            m.optimize()
+            result["secondary_status"] = str(m.Status)
+            if m.SolCount:
+                z = _assignment(week,x)
+                value = evaluate(week,z,d)["cost"]
+                after = score(z)
+                if value <= primary["cost"] + tolerance and after < before - 1e-9:
+                    from .schedule import loads
+                    room_loads = loads(week,z,d)
+                    result.update(assignment=z, cost=value, bound=min(primary["bound"],value),
+                                  max_predicted_load=float(room_loads.max()),
+                                  squared_loads=float(room_loads @ room_loads),
+                                  empty_roster_rooms=int((room_loads==0.).sum()),
+                                  secondary_after=after, secondary_accepted=True,
+                                  primary_cost_increase=value-primary["cost"])
+        else:
+            result["secondary_status"] = "SETUP_BUDGET"
+    except gp.GurobiError as exc:
+        result["secondary_status"] = f"GUROBI_{exc.errno}"
+    finally:
+        if m is not None:
+            m.dispose()
+        result["secondary_seconds"] = time.monotonic()-started
+    return result

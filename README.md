@@ -1,75 +1,45 @@
-# UHN surgery planning: revised retrospective experiment
+# UHN surgery planning: factorial retrospective experiment
 
-One dataset, three learned policies (Accuracy-trained, Response-aware, Decision-aware), and three references (Booked, Perfect advice, Hindsight). The fixed roster, eligibility reconstruction and common structural features are unchanged. Scheduling now returns a certified primary-cost optimum without a secondary objective.
-
-## Code layout
-
-- `surgery/`: cohort and features, weekly instances, scheduling model, solver, learning objectives and optimization.
-- `experiments/`: data preparation (`prepare.py`), configuration (`config.py`), orchestration (`run.py`), tuning (`tune.py`), planner cache (`cache.py`), and behavioral stress tests (`stress.py`).
-- `analysis/`: publication report (`report.py`), paired comparisons (`comparisons.py`), and operational audit (`audit.py`).
-- `tests/`: regression tests.
-
-The former `surgery.weekly_data` module is a compatibility import for the `Week` class serialized in existing context pickles. New code uses `surgery.instances`.
+One common cohort and feature representation. Booked, uncapped Accuracy-trained (AT), original Decision-aware (DA-0), refined Decision-aware (DA-1), Perfect advice and Hindsight. DA-1 removes the regret contribution of components whose feasible assignment is unique, but retains every case in displayed accuracy loss. No cross-validation or test-based configuration selection.
 
 ## Run
 
-Use Python and the dependencies in requirements-lock.txt, with a working full Gurobi license for the real study. Keep the workbook and all generated artifacts outside version control.
+Use Python 3.12 and a full Gurobi license. Existing paper_v2 context pickles are compatible; the new run uses artifacts/paper_v3 and must not overwrite previous results.
 
 ```bash
 python -m pip install -r requirements-lock.txt
 python -m pip install -e . --no-deps
 python -m pytest -q
-python -m experiments.prepare --workbook /path/to/UHNOperating_RoomScheduling2011-2013.xlsx
-python -m experiments.run --stage cv --cores 15
-python -m experiments.run --stage train --cores 15
-python -m experiments.run --stage evaluate --cores 15
-python -m experiments.run --stage stress --cores 15
+# Only if the existing context is unavailable:
+# python -m experiments.prepare --workbook /path/to/UHNOperating_RoomScheduling2011-2013.xlsx
+python -m experiments.run --stage all --cores 15
 python -m analysis.report
 ```
 
-Use `--stage all` to combine the four experiment stages. `--help` lists the settings. Keep the same settings and output directory when resuming. The default directory is `artifacts/paper_v2`. The module renaming preserves existing `paper_v2` contexts and checkpoints; earlier experiment schemas remain incompatible. Time a development run in a separate directory with a small candidate grid before committing to the full search. The final test outcomes must not select settings.
+Stages: train, evaluate, stress, all. The same command resumes an interrupted run. Evaluation results are partitioned by scenario, response setting, planner and policy; completed partitions are skipped. Training checkpoints and cache files are reused. To run a development subset, specify a new --out directory and --scenarios, --ties, --at-lambdas, --da-lambdas, --mus. For longer retries of unresolved evaluation components, use --extra-retry-seconds 3600. The training MM budget and primary solver defaults are unchanged. --secondary-seconds defaults to 0.1; no secondary optimality proof is required. This is a best-effort wall-clock budget, including setup before the solve, not a hard operating-system deadline.
 
-## Scientific specification
+## Matrix and scientific specification
 
-- Chronological 75/25 by complete calendar weeks (78/26); five contiguous training-only CV folds. Each training fold fits statistical features offline, excluding the case's own date; validation and test features use the fitting sample only. The structural scaler is fitted on the fitting sample.
-- All methods use the same feature definitions (28 case plus 6 structural features in the full cohort; fold dimensions may differ when a service is absent).
-- Accuracy-trained: one regularized LAD LP per context and candidate, uncapped displayed correction except positivity; final coefficients are shared across all scenarios and initialize both other methods. The LP fits raw booking errors; the validation score uses the actual positive displayed duration.
-- Response-aware: ordinary post-review MAE plus coefficient and displayed-accuracy penalties.
-- Decision-aware: the normalized VF core (planned overtime plus total post-review underestimation) plus the same types of penalties; direct MM/pDCA with normalized planner-gap certificates.
-- No fixed empirical accuracy budget. Tune lambda and mu using method-specific held-out criteria, with one behavioral scenario (0.8,60). Screening uses two folds for DA, then five for finalists; CV uses reduced MM budgets. Initial grids are in the CLI.
-- Response-aware, Decision-aware and Perfect advice cap displayed corrections at the credibility radius, with case-specific lower bound ensuring positive durations. Every learned policy faces the same three-regime actual response, rho=1. AT is never re-clipped to credibility, including in stress tests.
-- Costs: overtime 1.5, idle 1; core training losses averaged by calendar week.
-- Ten nominal scenarios, shared Booked and Hindsight references, frozen-display adoption and credibility tests. No extra benchmarks or planner sensitivity experiments.
+- 78 training and 26 test weeks; features, response function, fixed roster, costs and regularization unchanged.
+- AT: lambda = 0.05, 0.1, 0.5, 1, 5. One LAD fit per lambda across all scenarios and rules.
+- DA-0 and DA-1: lambda = 0.05, 0.1, 0.5, 1; mu = 0, 0.125, 0.5, 2. Initialize both with the AT coefficients at the same lambda; each rule is used in both MM and evaluation.
+- T0: primary only; T1: deterministic SHA-derived linear assignment score; T2: maximum predicted block load; T3: sum of squared predicted block loads. Each secondary solve starts from the certified primary optimum, preserves its cost to numerical tolerance, and falls back to it if no feasible improvement is found. Secondary ranking uses planning durations only (actual durations only for the explicitly infeasible-in-practice Hindsight reference). Cache primary solutions separately from secondary solutions, and do not solve secondaries on invariant assignments.
+- DA-1 excludes unique-assignment components from planned overtime and underestimation, retains the original week denominator and accuracy loss across all cases, and skips their planner calls. MM certificates account for the selected primary-cost gap. The unpenalized bound decrease diagnostic subtracts regularization and accuracy penalty changes.
+- 10 scenarios, 40 configurations per planner per scenario, 1,600 nominal evaluations and 1,280 DA fits (plus 5 shared AT fits). Existing frozen-response stress settings are retained for the learned policies, Booked and Hindsight; 2,964 additional stress evaluations. These are evaluations of existing policies, not new fits.
+- Retrospective evidence: earlier test outcomes have been inspected. Report the grid transparently rather than selecting the best test configuration.
 
 ## Outputs
 
-The experiment writes candidate scores, selected hyperparameters, policy coefficients, MM trajectories, and complete case/block/component results. Planner checkpoints are content-based and shared across stages. Evaluation retries uncertified components and stops rather than silently discarding weeks. The reporting command writes weekly, hospital and overall summaries, booking-error threshold tables, paired differences, stability diagnostics and figures. Optional `--bootstrap` computes conditional paired weekly and moving-block intervals from saved observations only.
+- policies/ — coefficients, per-iteration MM checkpoints and training diagnostics.
+- plans_primary/ and plans_secondary/ — content-addressed scheduling results including bounds and assignments; secondary keys include rule and time budget.
+- evaluation/nominal/ and evaluation/stress/ — compressed case, block and component CSVs per configuration, plus a completion marker. Case files include eligible and selected blocks, original and Booked blocks, raw/displayed/reviewed durations and behavioral regime; component files include original and refined regret bounds, absolute correction sums, primary and secondary solver information.
+- analysis.report — coverage-checked weekly, site and overall tables, paired differences relative to Booked and matched DA variants, disturbance-regret plots, and training trajectories. Use --main-only to report before stress completes; optional --bootstrap uses saved weekly observations.
 
-The cohort and evaluation are retrospective. Historical results have been examined during development; the later weeks are not an untouched prospective sample.
+## Code
 
+- surgery/: data, instances, features, costs, learning, schedule and solver.
+- experiments/: prepare, config, run, cache and stress settings.
+- analysis/: report, comparisons and operational audit.
+- tests/: mathematical and workflow regression tests.
 
-## Resume an incomplete evaluation
-
-Keep the original run directory, context, and options. For a component still uncertified after the original 900-second retry, use an extra time limit without changing the experiment contract:
-
-```bash
-python -m experiments.run --stage evaluate --extra-retry-seconds 3600
-python -m experiments.run --stage stress --extra-retry-seconds 3600
-python -m analysis.report
-```
-
-Already certified plans at the original limits are reused; only unresolved components reach the extra limit. For a complete main evaluation with unfinished stress tests, use `python -m analysis.report --main-only`, which writes to `publication_main`. Main coverage is always checked. No change to the primary planning objective or training settings is made.
-
-
-## Resume the previous hash-era run without retraining
-
-For a completed set of learned policies, keep the same original settings and directory and run only:
-
-```bash
-python -m experiments.run --stage evaluate --cores 15
-python -m analysis.report --main-only
-python -m experiments.run --stage stress --cores 15
-python -m analysis.report
-```
-
-The first evaluation archives old main/stress output under `archive_hash_evaluation/` and uses a separate `plans_primary/` cache. It does not change the selected hyperparameters, learned coefficients or training trajectories. Every method and scenario is reevaluated with the same primary-only planner, using the existing fixed single-threaded solver portfolio. Multiple primary-optimal schedules are allowed. The run contract records that the migrated DA hyperparameters were selected using the former hash-based validation scheduler; the fresh evaluation does not claim they were retuned under the new rule. Do not run CV or train in the migrated directory. A fresh run from scratch uses primary-only planning for both tuning and evaluation.
+The two-line surgery.weekly_data compatibility import is retained solely for older Week pickles. Keep data and generated artifacts outside Git.

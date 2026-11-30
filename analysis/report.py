@@ -9,11 +9,12 @@ import argparse
 import json
 import pickle
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
-from experiments.run import METHODS, METHOD_NAMES
+from experiments.run import METHODS, METHOD_NAMES, configurations, evaluation_settings, result_root
 from experiments.config import DEFAULT_CONTEXT
 from analysis.comparisons import paired_analysis
 
@@ -133,30 +134,40 @@ ADDITIVE = ["cases", "blocks", "capacity", "booked_minutes", "reviewed_minutes",
             "cancellation", "slack_absorption", "loss_bound", "loss_bound_lower",
             "overtime_regret", "regret_bound", "moved_cases", "shortened",
             "displayed_correction", "implemented_correction", "accepted_cases",
-            "decay_cases", "discarded_cases"]
+            "decay_cases", "discarded_cases", "absolute_displayed_correction",
+            "absolute_implemented_correction", "refined_regret_bound",
+            "secondary_seconds", "secondary_accepted", "primary_cost_increase"]
 
 
 def check_coverage(components):
     if components.empty or not components.complete.all():
         raise ValueError("Missing certified component results")
     expected = set(components.component)
-    for _, rows in components.groupby(["scenario", "stress", "method"]):
+    identity = ["scenario","stress","tie","policy"] if "policy" in components else ["scenario","stress","method"]
+    for _, rows in components.groupby(identity):
         if rows.component.duplicated().any() or set(rows.component) != expected:
             raise ValueError("Inconsistent evaluation component coverage")
     expected_methods = set(components.method)
-    for _, rows in components.groupby(["scenario", "stress"]):
+    for _, rows in components.groupby(["scenario", "stress"]+(["tie"] if "tie" in components else [])):
         if set(rows.method) != expected_methods:
             raise ValueError("Missing evaluation method")
 
 
 def summarize(components, by_site=False):
     keys = ["scenario", "alpha", "h", "stress", "actual_alpha", "actual_h"]
+    if "tie" in components:
+        keys += ["tie"]
     if by_site:
         keys += ["group"]
-    weekly = components.groupby(keys+["method", "week"], as_index=False)[ADDITIVE].sum()
-    summary = weekly.groupby(keys+["method"], as_index=False)[ADDITIVE].sum()
-    counts = weekly.groupby(keys+["method"]).week.nunique().rename("weeks").reset_index()
-    summary = summary.merge(counts, on=keys+["method"])
+    identity = keys+["method"]+(["policy"] if "policy" in components else [])
+    weekly = components.groupby(identity+["week"], as_index=False)[ADDITIVE].sum()
+    summary = weekly.groupby(identity, as_index=False)[ADDITIVE].sum()
+    counts = weekly.groupby(identity).week.nunique().rename("weeks").reset_index()
+    summary = summary.merge(counts,on=identity)
+    if "policy" in components:
+        hp = components[["policy","lam","mu"]].drop_duplicates()
+        summary = summary.merge(hp,on="policy",validate="many_to_one")
+        weekly = weekly.merge(hp,on="policy",validate="many_to_one")
     booked = summary[summary.method=="BOOKED"][keys+["overtime"]].rename(
         columns={"overtime":"booked_overtime"})
     oracle = summary[summary.method=="HINDSIGHT"][keys+["overtime"]].rename(
@@ -167,9 +178,9 @@ def summarize(components, by_site=False):
     summary["gap_closed_fraction"] = np.where(gap>1e-8,
         (summary.booked_overtime-summary.overtime)/gap, np.nan)
     for col in ("cost", "overtime", "idle", "planned_overtime", "overtime_regret",
-                "regret_bound", "underestimation", "overestimation"):
+                "regret_bound", "refined_regret_bound", "underestimation", "overestimation"):
         summary[col+"_per_week"] = summary[col]/summary.weeks
-    for col in ("mae", "displayed_mae", "bias", "displayed_bias"):
+    for col in ("mae", "displayed_mae", "bias", "displayed_bias", "absolute_displayed_correction", "absolute_implemented_correction"):
         summary[col+"_per_case"] = summary[col]/summary.cases
     for col in ("moved_cases", "shortened", "accepted_cases", "decay_cases", "discarded_cases"):
         summary[col+"_share"] = summary[col]/summary.cases
@@ -180,126 +191,96 @@ def summarize(components, by_site=False):
 
 def main_figures(summary, figures):
     import matplotlib.pyplot as plt
-    for metric, label, name in [
-        ("overtime_saved_per_week", "Overtime saved per week (min)", "responsiveness"),
-        ("mae_per_case", "Post-review MAE (min)", "post_review_accuracy")]:
-        fig, axes = plt.subplots(1, 2, figsize=(9, 3.7), sharey=True)
-        for ax, alpha in zip(axes, (.5, .8)):
-            for method in METHODS[1:4]:
-                data = summary[(summary.alpha==alpha)&(summary.method==method)].sort_values("h")
-                if not data.empty:
-                    ax.plot(data.h, data[metric], marker="o", label=METHOD_NAMES[method])
-            ax.set(title=f"Adoption = {alpha:g}", xlabel="Credibility radius (min)")
-            ax.axhline(0, color="gray", linewidth=.5)
-        axes[0].set_ylabel(label)
-        handles, _ = axes[1].get_legend_handles_labels()
-        if handles:
-            axes[1].legend(fontsize=8)
-        save_figure(fig, figures, name)
-    fig, ax = plt.subplots(figsize=(6.8, 4))
-    for method in METHODS[1:4]:
-        data = summary[summary.method==method]
-        ax.scatter(data.mae_per_case, data.overtime_saved_per_week, label=METHOD_NAMES[method])
-    ax.set(xlabel="Post-review MAE (min)", ylabel="Overtime saved per week (min)")
-    ax.legend()
-    save_figure(fig, figures, "accuracy_vs_weekly_overtime")
+    for (scenario,tie), group in summary.groupby(["scenario","tie"]):
+        fig, ax = plt.subplots(figsize=(6.8,4))
+        for method in METHODS:
+            data = group[group.method==method]
+            if not data.empty:
+                ax.scatter(data.absolute_displayed_correction_per_case,
+                           data.overtime_regret_per_week,label=METHOD_NAMES[method])
+        ax.set(xlabel="Mean absolute displayed correction (min)",
+               ylabel="Realized regret (min/week)",title=f"{scenario} / {tie}")
+        ax.legend(fontsize=8)
+        save_figure(fig,figures,f"disturbance_regret_{scenario}_{tie}")
 
 
 def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=False):
     contract = json.loads((run/"experiment_contract.json").read_text())
-    if contract.get("evaluation_planner") != "primary_only":
-        raise ValueError("Run the primary-only evaluation before reporting")
-    tables, figures = output/"tables", output/"figures"
-    tables.mkdir(parents=True, exist_ok=True)
-    figures.mkdir(parents=True, exist_ok=True)
-    components = read_csv(run/"component_results.csv")
-    if set(components.method) != set(METHODS):
-        raise ValueError("Expected all six methods and references")
-    check_coverage(components)
-    from experiments.run import scenario_id
-    expected_scenarios = {scenario_id(*pair) for pair in contract["scenarios"]}
-    observed_scenarios = set(components.scenario)
-    if observed_scenarios != expected_scenarios:
-        raise ValueError(f"{run}: main scenario coverage mismatch; "
-                         f"missing={sorted(expected_scenarios-observed_scenarios)}, "
-                         f"unexpected={sorted(observed_scenarios-expected_scenarios)}")
+    if contract.get("schema")!="paper_v3":
+        raise ValueError("Expected a paper_v3 factorial run")
+    args = SimpleNamespace(**contract,out=run)
+    args.scenarios = [tuple(s) for s in args.scenarios]
+    tables,figures = output/"tables",output/"figures"
+    tables.mkdir(parents=True,exist_ok=True)
+    figures.mkdir(parents=True,exist_ok=True)
     with context.open("rb") as stream:
-        expected_components = {key for key, _, _ in pickle.load(stream)["eval"]}
-    if set(components.component) != expected_components:
-        raise ValueError("Main evaluation does not contain every test component")
-    weekly, summary = summarize(components)
-    _, hospital = summarize(components, by_site=True)
-    for name, table in [("weekly_results", weekly), ("main_results", summary),
-                        ("hospital_results", hospital)]:
-        table.to_csv(run/f"{name}.csv", index=False)
-        table.to_csv(tables/f"{name}.csv", index=False)
-    paired_analysis(weekly, tables, bootstrap)
-    (run/"scenario_contrasts.csv").write_bytes((tables/"scenario_contrasts.csv").read_bytes())
-    main_figures(summary, figures)
+        ctx = pickle.load(stream)
+    from experiments.cache import sha
+    if sha(context.read_bytes()) != contract["context_sha256"]:
+        raise ValueError("Context does not match the experiment contract")
+    expected = {key for key,_,_ in ctx["eval"]}
+    def aggregate(stress):
+        weekly,summary,hospital = [],[],[]
+        for scenario,settings in evaluation_settings(args,stress):
+            for label,_,_ in settings:
+                for tie in args.ties:
+                    parts = []
+                    for method,lam,mu in configurations(args):
+                        if stress and method=="PERFECT_ADVICE":
+                            continue
+                        root = result_root(args,scenario,tie,method,lam,mu,label)
+                        if not (root/"complete.json").is_file():
+                            raise ValueError(f"Incomplete evaluation: {root}")
+                        part = read_csv(root/"components.csv.gz")
+                        if set(part.component)!=expected or part.component.duplicated().any():
+                            raise ValueError(f"Component coverage mismatch: {root}")
+                        parts.append(part)
+                    components = pd.concat(parts,ignore_index=True)
+                    check_coverage(components)
+                    w,s = summarize(components)
+                    _,h = summarize(components,by_site=True)
+                    weekly.append(w); summary.append(s); hospital.append(h)
+        return tuple(pd.concat(rows,ignore_index=True) if rows else pd.DataFrame()
+                     for rows in (weekly,summary,hospital))
+    weekly,summary,hospital = aggregate(False)
+    for name,table in (("weekly_results",weekly),("main_results",summary),("hospital_results",hospital)):
+        table.to_csv(run/f"{name}.csv",index=False)
+        table.to_csv(tables/f"{name}.csv",index=False)
+    paired_analysis(weekly,tables,bootstrap)
+    main_figures(summary,figures)
     retained = context.parent/"retained_cases.csv"
-    data = descriptive_statistics(pd.read_csv(retained), tables, figures) if retained.exists() else {}
-    numbers = dict(data=data, evaluation="retrospective; outcomes inspected during earlier development",
-                   scenarios=summary.to_dict("records"),
-                   evaluation_planner=contract["evaluation_planner"],
-                   tuning_planner=contract["tuning_planner"])
-    stress = run/"stress_component_results.csv"
-    numbers["stress_status"] = "not requested" if main_only else "not available"
-    if stress.exists() and not main_only:
-        from experiments.stress import stress_settings
-        rows = read_csv(stress)
-        expected = {(scenario_id(*nominal), label)
-                    for nominal, settings in stress_settings([tuple(p) for p in contract["scenarios"]])
-                    for label, _, _ in settings}
-        observed = set(zip(rows.scenario, rows.stress))
-        if observed != expected or set(rows.component) != expected_components:
-            raise ValueError(f"Stress evaluation incomplete; missing={sorted(expected-observed)}; "
-                             "resume stress or use --main-only")
-        check_coverage(rows)
-        if set(rows.method) != set(METHODS)-{"PERFECT_ADVICE"}:
-            raise ValueError("Stress evaluation missing methods")
-        numbers["stress_status"] = "complete"
-        stress_weekly, stress_summary = summarize(rows)
-        stress_weekly.to_csv(run/"stress_weekly.csv", index=False)
-        stress_summary.to_csv(run/"stress_summary.csv", index=False)
-        stress_summary.to_csv(tables/"response_stress.csv", index=False)
-        import matplotlib.pyplot as plt
-        fig, axes = plt.subplots(1, 2, figsize=(9, 3.7), sharey=True)
-        for ax, scenario in zip(axes, ("a0.5_h30", "a0.8_h60")):
-            for method in METHODS[1:4]:
-                d = stress_summary[(stress_summary.scenario==scenario)&
-                    (stress_summary.method==method)&stress_summary.stress.str.startswith("adoption_")]
-                d = d.sort_values("actual_alpha")
-                if not d.empty:
-                    ax.plot(d.actual_alpha, d.overtime_saved_per_week, marker="o",
-                            label=METHOD_NAMES[method])
-            ax.set(title=scenario, xlabel="Actual adoption")
-        axes[0].set_ylabel("Overtime saved per week (min)")
-        if axes[1].get_legend_handles_labels()[0]:
-            axes[1].legend(fontsize=8)
-        save_figure(fig, figures, "fixed_policy_adoption")
-    trajectory = []
-    for path in sorted(run.glob("scenarios/*/DECISION_AWARE/training.json")):
-        result = json.loads(path.read_text())
-        for row in result["history"] + [dict(result["final"], outer=len(result["history"])+1)]:
-            trajectory.append(dict(scenario=path.parents[1].name,
-                **{k:v for k,v in row.items() if k not in ("inner", "weights")}))
+    data = descriptive_statistics(pd.read_csv(retained),tables,figures) if retained.exists() else {}
+    numbers = dict(data=data,evaluation="retrospective; outcomes inspected during development",
+                   configurations=summary.to_dict("records"),stress_status="not requested")
+    if not main_only:
+        w,s,h = aggregate(True)
+        for name,table in (("stress_weekly",w),("stress_summary",s),("stress_hospital",h)):
+            if not table.empty:
+                table.to_csv(run/f"{name}.csv",index=False)
+        numbers["stress_status"]="complete"
+    trajectory=[]
+    for path in sorted(run.glob("policies/*/*/DA-*/training.json")):
+        result=json.loads(path.read_text())
+        for row in result["history"]+[dict(result["final"],outer=len(result["history"])+1)]:
+            trajectory.append(dict(scenario=path.parents[2].name,tie=path.parents[1].name,
+                policy=path.parent.name,**{k:v for k,v in row.items() if k not in ("inner","weights")}))
     if trajectory:
-        pd.DataFrame(trajectory).to_csv(run/"training_trajectories.csv", index=False)
-    (output/"numbers.json").write_text(json.dumps(json_safe(numbers), indent=2, allow_nan=False))
-    print(f"Generated tables and figures in {output}", flush=True)
+        pd.DataFrame(trajectory).to_csv(run/"training_trajectories.csv",index=False)
+    (output/"numbers.json").write_text(json.dumps(json_safe(numbers),indent=2,allow_nan=False))
+    print(f"Generated tables and figures in {output}",flush=True)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", type=Path, default=Path("artifacts/paper_v2"))
-    parser.add_argument("--context", type=Path, default=DEFAULT_CONTEXT)
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--bootstrap", action="store_true")
-    parser.add_argument("--main-only", action="store_true", help="Do not read stress results")
-    args = parser.parse_args()
-    output = args.out or args.run/("publication_main" if args.main_only else "publication")
-    report(args.run, args.context, output, args.bootstrap, args.main_only)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run",type=Path,default=Path("artifacts/paper_v3"))
+    parser.add_argument("--context",type=Path,default=DEFAULT_CONTEXT)
+    parser.add_argument("--out",type=Path)
+    parser.add_argument("--bootstrap",action="store_true")
+    parser.add_argument("--main-only",action="store_true")
+    args=parser.parse_args()
+    report(args.run,args.context,args.out or args.run/("publication_main" if args.main_only else "publication"),
+           args.bootstrap,args.main_only)
 
 
-if __name__ == "__main__":
+if __name__=="__main__":
     main()

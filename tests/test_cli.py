@@ -7,7 +7,7 @@ import pytest
 
 
 @pytest.mark.parametrize("module", [
-    "experiments.prepare", "experiments.tune", "experiments.run", "analysis.report",
+    "experiments.prepare", "experiments.run", "analysis.report",
 ])
 def test_research_commands_have_help(module):
     root = Path(__file__).resolve().parents[1]

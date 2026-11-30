@@ -11,6 +11,8 @@ def test_default_scenarios_and_immutable_contract(tmp_path):
     assert len(args.scenarios)==10
     assert (.3,15.) in args.scenarios and (.8,90.) in args.scenarios
     assert len(exp.METHODS)==6
+    assert len(list(exp.configurations(args)))==40
+    assert len(args.ties)==4
     assert not hasattr(args,"accuracy_budget")
     exp.prepare_output(args)
     exp.prepare_output(args)
@@ -52,7 +54,7 @@ def test_extra_retry_reuses_contract_and_only_retries_failures(tmp_path, monkeyp
     exp.prepare_output(args)
     calls = []
     class Cache:
-        def __init__(self, out, cores, seconds):
+        def __init__(self, out, cores, seconds, *args):
             self.seconds = seconds
         def solve(self, items, durations, tag):
             keys = [key for key, _, _ in items]
@@ -64,42 +66,6 @@ def test_extra_retry_reuses_contract_and_only_retries_failures(tmp_path, monkeyp
         np.array([10.,20.]), "test", args)
     assert all(row["complete"] for row in plans.values())
     assert calls == [(300, ["a", "b"]), (900, ["b"]), (3600, ["b"])]
-
-
-def test_migrate_frozen_policies_and_archive_only_evaluation(tmp_path):
-    import json
-    context = tmp_path/"context.pkl"
-    context.write_bytes(b"toy")
-    root = tmp_path/"run"
-    args = exp.parse_args(["--context", str(context), "--out", str(root),
-                           "--stage", "evaluate", "--scenarios", "0.5:30"])
-    exp.prepare_output(args)
-    contract = root/"experiment_contract.json"
-    old = json.loads(contract.read_text())
-    old.pop("evaluation_planner")
-    old.pop("tuning_planner")
-    exp.save(contract, old)
-    policies = [root/"selected_hyperparameters.json", root/"accuracy"/"policy.json"]
-    policies += [exp.policy_root(args, (.5,30.), m)/"policy.json" for m in exp.LEARNED[1:]]
-    for path in policies:
-        exp.save(path, {"frozen": True})
-    (root/"component_results.csv").write_text("old results")
-    (root/"stress_component_results.csv").write_text("old stress")
-    (root/"plans").mkdir()
-    (root/"plans"/"old.json").write_text("old plan")
-    exp.prepare_output(args)
-    assert all(json.loads(p.read_text()) == {"frozen": True} for p in policies)
-    assert (root/"plans"/"old.json").exists()
-    assert (root/"archive_hash_evaluation"/"component_results.csv").read_text() == "old results"
-    assert not (root/"stress_component_results.csv").exists()
-    assert json.loads(contract.read_text())["tuning_planner"] == "hash"
-    assert json.loads(contract.read_text())["evaluation_planner"] == "primary_only"
-    (root/"component_results.csv").write_text("new results")
-    exp.prepare_output(args)
-    assert (root/"component_results.csv").read_text() == "new results"
-    args.stage = "cv"
-    with pytest.raises(ValueError, match="frozen"):
-        exp.prepare_output(args)
 
 
 def test_primary_cache_compatibility(tmp_path, monkeypatch):

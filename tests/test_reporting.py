@@ -49,10 +49,10 @@ def test_paired_weekly_summaries(tmp_path):
     components=pd.DataFrame(rows)
     check_coverage(components)
     weekly,summary=summarize(components)
-    assert summary.loc[summary.method=="DECISION_AWARE","gap_closed_fraction"].iloc[0]==pytest.approx(.6)
+    assert summary.loc[summary.method=="DA-1","gap_closed_fraction"].iloc[0]==pytest.approx(.6)
     paired_analysis(weekly,tmp_path,bootstrap=True)
     intervals=pd.read_csv(tmp_path/"conditional_bootstrap.csv")
-    result=intervals[(intervals.contrast=="DECISION_AWARE minus BOOKED")&(intervals.block_length==1)]
+    result=intervals[(intervals.contrast=="DA-1 minus BOOKED")&(intervals.block_length==1)]
     assert result.low.iloc[0]==result.high.iloc[0]==-3.
     with pytest.raises(ValueError,match="coverage"):
         check_coverage(components.iloc[:-1])

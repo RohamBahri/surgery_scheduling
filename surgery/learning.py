@@ -74,7 +74,7 @@ class ResponseDC:
         P, N, _, _ = self.parts(raw)
         np.testing.assert_allclose(P - N, self.correction(raw), rtol=0, atol=1e-8)
 
-def room_matrix(items, plans, n_cases):
+def room_matrix(items, plans, n_cases, active=None):
     """All roster blocks, INCLUDING UNUSED 480-minute blocks."""
     rr=[];cc=[];counts=[]
     for key,c,rows in items:
@@ -89,8 +89,9 @@ def room_matrix(items, plans, n_cases):
             rr.extend([len(counts)]*len(ix))
             cc.extend(ix.tolist())
             counts.append(len(ix))
-    if len(cc)!=n_cases or len(set(cc))!=n_cases:
-        raise AssertionError("Every case must appear exactly once")
+    expected = set(range(n_cases)) if active is None else set(np.flatnonzero(active))
+    if len(cc) != len(expected) or set(cc) != expected:
+        raise AssertionError("Every active case must appear exactly once")
     S=sparse.csr_matrix((np.ones(len(cc)),(rr,cc)),
                         shape=(len(counts),n_cases))
     return S,np.asarray(counts,int)
@@ -121,6 +122,10 @@ class DCObjective:
             raise ValueError("Case arrays must match design")
         if mode == "VF" and (rooms is None or rooms.shape[1] != self.n):
             raise ValueError("VF requires fixed physical-room assignments")
+        self.active = (np.asarray(rooms.sum(axis=0)).ravel() if mode == "VF"
+                       else np.ones(self.n))
+        if not np.isin(self.active, [0., 1.]).all():
+            raise ValueError("Active cases must be assigned exactly once")
 
     def parts(self, w):
         P, N, Pp, Np = self.map.parts(self.base + self.X @ w)
@@ -138,9 +143,12 @@ class DCObjective:
             sp, sn = S @ P, S @ N
             O = np.maximum(offset + sp, sn)
             o = np.where(offset + sp > sn, 1., np.where(offset + sp < sn, 0., .5))
-            G = A.sum() + O.sum()
-            dp = (a + np.asarray(S.T @ o).ravel()) * Pp
-            dn = (1. - a + np.asarray(S.T @ (1. - o)).ravel()) * Np
+            active = self.active
+            H = ((P + N)*active).sum()
+            hraw = (Pp + Np)*active
+            G = active @ A + O.sum()
+            dp = (active*a + np.asarray(S.T @ o).ravel()) * Pp
+            dn = (active*(1. - a) + np.asarray(S.T @ (1. - o)).ravel()) * Np
         if self.accuracy_mu:
             alpha = self.map.alpha
             showP, showN = P / alpha, N / alpha
@@ -236,13 +244,15 @@ class ConvexEpigraphQP:
             B=m.addMVar(n,lb=-GRB.INFINITY,name="display_accuracy_envelope")
             m.addConstr(B>=P/a,name="display_accuracy_plus")
             m.addConstr(B>=e+N/a,name="display_accuracy_minus")
-        if objective.mode=="VF":
+        O_sum = 0.
+        if objective.mode=="VF" and objective.rooms.shape[0]:
             S=objective.rooms
             offset = S @ objective.booked - CAPACITY
             sp, sn = S @ P, S @ N
             O = m.addMVar(S.shape[0], lb=-GRB.INFINITY, name="overtime_dc")
             m.addConstr(O >= offset + sp, name="overtime_P")
             m.addConstr(O >= sn, name="overtime_N")
+            O_sum = O.sum()
 
         absw=m.addMVar(p,lb=0.,name="abs_coeff")
         m.addConstr(absw>=self.w)
@@ -250,7 +260,7 @@ class ConvexEpigraphQP:
         if objective.mode == "POST":
             self.base_G = (2. * A.sum() - float(e.sum())) / objective.weeks
         else:
-            self.base_G = (A.sum() + O.sum()) / objective.weeks
+            self.base_G = (objective.active @ A + O_sum) / objective.weeks
         self.base_G += objective.lam * (objective.penalize @ absw)
 
         if objective.accuracy_mu:
@@ -437,9 +447,14 @@ def pdca(objective, start, *, radius=64., outer=25, prox=1e-3,
 
 def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
           iterations=30, radius=100., pdca_steps=50, max_cuts=80,
-          backend="gurobi", solve_plans, accuracy_mu=0.):
+          backend="gurobi", solve_plans, accuracy_mu=0., exclude_invariant=False):
     """Direct MM: accept only improvements exceeding the normalized planner gap."""
     weeks = len({str(c.monday) for _, c, _ in items})
+    from .solver import invariant
+    active_items = [item for item in items if not exclude_invariant or not invariant(item[1])]
+    active = np.zeros(len(booked), dtype=bool)
+    for _, _, rows in active_items:
+        active[rows] = True
     root = Path(root)
     status = root / "vf_direct_progress.json"
     theta = np.asarray(start, float)
@@ -453,10 +468,10 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
     for outer in range(len(state["history"]), iterations):
         tick = time.perf_counter()
         d = response_map.reviewed(X @ theta)
-        candidates = solve_plans(items, d, outer)
+        candidates = solve_plans(active_items, d, outer) if active_items else {}
         selected, gap, planned, realized = {}, 0., 0., 0.
         from .schedule import loads
-        for key, c, rows in items:
+        for key, c, rows in active_items:
             candidate = candidates[key]
             z = candidate["assignment"]
             loads(c, z, d[rows])
@@ -469,7 +484,7 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
             realized += np.maximum(loads(c, z, c.actual) - CAPACITY, 0.).sum()
             selected[key] = z
         gap /= KAPPA * weeks
-        S, _ = room_matrix(items, selected, len(booked))
+        S, _ = room_matrix(active_items, selected, len(booked), active)
         objective = DCObjective(booked, X, np.zeros_like(booked), response_map,
                                 mode="VF", actual=actual, weeks=weeks, rooms=S,
                                 lam=lam, accuracy_mu=accuracy_mu)
@@ -486,9 +501,15 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
                    majorizer_after=after, majorizer_decrease=decrease,
                    certified_planner_gap=gap, accepted=accepted,
                    guaranteed_penalized_objective_decrease_lower_bound=decrease-gap,
-                   guaranteed_exact_vf_decrease_lower_bound=decrease-gap if not accuracy_mu else None,
+                   guaranteed_exact_vf_decrease_lower_bound=(decrease-gap
+                       -lam*(np.abs(theta[1:]).sum()-np.abs(trial[1:]).sum())
+                       -accuracy_mu*(np.abs(shown_error).sum()-np.abs(actual-booked-response_map.display(X @ trial)).sum())/weeks),
+                   active_cases=int(active.sum()), active_components=len(active_items),
                    planned_overtime=float(planned), realized_overtime=float(realized),
-                   underestimation=float(np.maximum(error, 0.).sum()),
+                   underestimation=float(np.maximum(error[active], 0.).sum()),
+                   all_underestimation=float(np.maximum(error, 0.).sum()),
+                   displayed_disturbance=float(np.abs(response_map.display(X @ theta)).mean()),
+                   implemented_disturbance=float(np.abs(d-booked).mean()),
                    overestimation=float(np.maximum(-error, 0.).sum()),
                    displayed_mae=float(np.abs(shown_error).mean()),
                    post_review_mae=float(np.abs(error).mean()),
