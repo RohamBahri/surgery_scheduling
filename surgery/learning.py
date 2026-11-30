@@ -470,6 +470,7 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
         d = response_map.reviewed(X @ theta)
         candidates = solve_plans(active_items, d, outer) if active_items else {}
         selected, gap, planned, realized = {}, 0., 0., 0.
+        certified = 0
         from .schedule import loads
         for key, c, rows in active_items:
             candidate = candidates[key]
@@ -483,6 +484,7 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
             planned += np.maximum(loads(c, z, d[rows]) - CAPACITY, 0.).sum()
             realized += np.maximum(loads(c, z, c.actual) - CAPACITY, 0.).sum()
             selected[key] = z
+            certified += int(candidate.get("complete",False))
         gap /= KAPPA * weeks
         S, _ = room_matrix(active_items, selected, len(booked), active)
         objective = DCObjective(booked, X, np.zeros_like(booked), response_map,
@@ -505,6 +507,7 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
                        -lam*(np.abs(theta[1:]).sum()-np.abs(trial[1:]).sum())
                        -accuracy_mu*(np.abs(shown_error).sum()-np.abs(actual-booked-response_map.display(X @ trial)).sum())/weeks),
                    active_cases=int(active.sum()), active_components=len(active_items),
+                   certified_components=certified,
                    planned_overtime=float(planned), realized_overtime=float(realized),
                    underestimation=float(np.maximum(error[active], 0.).sum()),
                    all_underestimation=float(np.maximum(error, 0.).sum()),

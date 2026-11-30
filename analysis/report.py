@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
-from experiments.run import METHODS, METHOD_NAMES, configurations, evaluation_settings, result_root
+from experiments.run import METHODS, METHOD_NAMES, configurations, evaluation_settings, result_root, result_complete
 from experiments.config import DEFAULT_CONTEXT
 from analysis.comparisons import paired_analysis
 
@@ -193,11 +193,12 @@ def main_figures(summary, figures):
     import matplotlib.pyplot as plt
     for (scenario,tie), group in summary.groupby(["scenario","tie"]):
         fig, ax = plt.subplots(figsize=(6.8,4))
-        for method in METHODS:
+        for method in METHODS[:-1]:
             data = group[group.method==method]
             if not data.empty:
                 ax.scatter(data.absolute_displayed_correction_per_case,
                            data.overtime_regret_per_week,label=METHOD_NAMES[method])
+        ax.axhline(0.,color="gray",linewidth=.7,label="Hindsight lower bound")
         ax.set(xlabel="Mean absolute displayed correction (min)",
                ylabel="Realized regret (min/week)",title=f"{scenario} / {tie}")
         ax.legend(fontsize=8)
@@ -229,11 +230,15 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
                         if stress and method=="PERFECT_ADVICE":
                             continue
                         root = result_root(args,scenario,tie,method,lam,mu,label)
-                        if not (root/"complete.json").is_file():
+                        if not result_complete(root):
                             raise ValueError(f"Incomplete evaluation: {root}")
                         part = read_csv(root/"components.csv.gz")
                         if set(part.component)!=expected or part.component.duplicated().any():
                             raise ValueError(f"Component coverage mismatch: {root}")
+                        marker=json.loads((root/"complete.json").read_text())
+                        if (marker["components"]!=len(part) or marker["blocks"]!=int(part.blocks.sum())
+                                or marker["cases"]!=int(part.cases.sum())):
+                            raise ValueError(f"Result counts mismatch: {root}")
                         parts.append(part)
                     components = pd.concat(parts,ignore_index=True)
                     check_coverage(components)

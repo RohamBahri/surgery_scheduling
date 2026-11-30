@@ -160,6 +160,7 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cache, hind
     error = actual-reviewed
     active = np.zeros(len(b),bool)
     planned = realized = full_planned = full_realized = gap = 0.
+    certified = 0
     for key,c,rows in ctx["train"]:
         plan = plans.get(key)
         z = plan["assignment"] if plan is not None else c.original
@@ -172,6 +173,7 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cache, hind
             planned += p
             realized += a
             gap += max(0.,plan["cost"]-plan["bound"])
+            certified += int(plan["complete"])
     weeks = week_count(ctx["train"])
     active_oracle = sum(hindsight[key] for key,_,_ in active_items)
     under = float(np.maximum(error[active],0).sum())
@@ -187,7 +189,8 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cache, hind
         mu_penalty=float(mu*np.abs(actual-b-displayed).sum()/weeks),
         certified_planner_gap=gap/(KAPPA*weeks),
         surrogate_upper_per_week=(planned+under)/weeks,
-        active_cases=int(active.sum()), active_components=len(active_items))
+        active_cases=int(active.sum()), active_components=len(active_items),
+        certified_components=certified)
     final["penalized_objective_upper"] = final["surrogate_upper_per_week"]+final["lambda_penalty"]+final["mu_penalty"]
     for row in result["history"]+[final]:
         row["realized_regret"] = row["realized_overtime"]-active_oracle
@@ -384,6 +387,13 @@ def result_root(args,scenario,tie,method,lam,mu,label="nominal"):
     return args.out/"evaluation"/("nominal" if label=="nominal" else "stress")/scenario_id(*scenario)/label/tie/policy_id(method,lam,mu)
 
 
+RESULT_FILES = ("components.csv.gz","blocks.csv.gz","cases.csv.gz")
+
+
+def result_complete(root):
+    return (root/"complete.json").is_file() and all((root/file).is_file() for file in RESULT_FILES)
+
+
 def evaluation_settings(args,stress=False):
     if stress:
         from experiments.stress import stress_settings
@@ -406,13 +416,14 @@ def evaluate_all(ctx,X,args,stress=False):
                 raw,shown = frozen_display(ctx,X,args,scenario,method,lam,mu,tie)
                 for label,a,h in settings:
                     root = result_root(args,scenario,tie,method,lam,mu,label)
-                    if (root/"complete.json").exists():
+                    if result_complete(root):
                         continue
+                    (root/"complete.json").unlink(missing_ok=True)
                     meta = dict(tie=tie,policy=policy_id(method,lam,mu),lam=lam,mu=mu)
                     rows = evaluation_rows(ctx,args,scenario,{method:raw},{method:shown},
                             (a,h),cache,label=label,reference_plans=references,metadata=meta)
                     root.mkdir(parents=True,exist_ok=True)
-                    for file,records in zip(("components.csv.gz","blocks.csv.gz","cases.csv.gz"),rows):
+                    for file,records in zip(RESULT_FILES,rows):
                         pd.DataFrame(records).to_csv(root/file,index=False)
                     save(root/"complete.json",dict(**meta,scenario=scenario_id(*scenario),stress=label,
                                                    components=len(rows[0]),blocks=len(rows[1]),cases=len(rows[2])))

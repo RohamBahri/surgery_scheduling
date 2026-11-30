@@ -96,6 +96,9 @@ def test_secondary_preserves_primary(rule):
     assert z["complete"]
     assert evaluate(c,z["assignment"],c.booked)["cost"]<=primary["cost"]+1e-6
     assert z["secondary_after"]<=z["secondary_before"]+1e-9
+    fallback=break_tie(c,c.booked,primary,rule,1e-10)
+    assert fallback["assignment"]==primary["assignment"]
+    assert not fallback["secondary_accepted"]
     c.actual[:]=[40.,700.,50.]
     other=break_tie(c,c.booked,primary,rule,.1)
     assert other["secondary_before"]==z["secondary_before"]
@@ -126,3 +129,22 @@ def test_masked_exact_qp():
             assert info["objective"]==pytest.approx(G2-h@w+.0005*np.square(w-center).sum(),abs=1e-5)
         finally:
             qp.close()
+
+
+@pytest.mark.parametrize("rule",["T2","T3"])
+def test_secondary_can_improve_a_degenerate_primary_solution(rule):
+    gp=pytest.importorskip("gurobipy")
+    try:
+        probe=gp.Model()
+        probe.dispose()
+    except gp.GurobiError:
+        pytest.skip("No Gurobi license")
+    from surgery.solver import break_tie
+    c=component([100.,120.,140.],[100.,120.,140.],[(0,1)]*3)
+    z=[0,0,0]
+    cost=evaluate(c,z,c.booked)["cost"]
+    primary=dict(assignment=z,cost=cost,bound=cost,complete=True)
+    improved=break_tie(c,c.booked,primary,rule,2.)
+    assert improved["secondary_accepted"]
+    assert improved["secondary_after"]<improved["secondary_before"]
+    assert improved["cost"]==pytest.approx(cost)

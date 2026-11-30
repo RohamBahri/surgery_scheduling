@@ -99,7 +99,12 @@ class PlannerCache:
                     results[key]=entry["result"]
                     continue
             job = (key,c,d,self.seconds) if primary is None else (key,c,d,primary[key],self.tie,self.secondary_seconds)
-            pending.append((job,path,signature))
+            if primary is None and invariant(c):
+                # No optimization or process dispatch, and no need to write
+                # a new file for a uniquely determined assignment.
+                _, results[key] = _plan_job(job)
+            else:
+                pending.append((job,path,signature))
         print(tag,":",len(results),"cached,",len(pending),"to solve",flush=True)
         started=time.perf_counter()
         done=0
