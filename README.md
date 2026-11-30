@@ -18,7 +18,46 @@ python -m analysis.report
 
 Stages: train, evaluate, stress, all. The same command resumes an interrupted run. Evaluation results are partitioned by scenario, response setting, planner and policy; completed partitions are skipped. Training checkpoints and cache files are reused. To run a development subset, specify a new --out directory and --scenarios, --ties, --at-lambdas, --da-lambdas, --mus. For longer retries of unresolved evaluation components, use --extra-retry-seconds 3600. The training MM budget and primary solver defaults are unchanged. --secondary-seconds defaults to 5 seconds; no secondary optimality proof is required. This is a best-effort wall-clock budget, including setup before the solve, not a hard operating-system deadline.
 
-## Matrix and scientific specification
+## Resume the reduced main experiment (November 30)
+
+Stop the original process and its workers before starting this entrypoint.
+Do not delete artifacts/paper_v3 or recreate its context. Keep the original
+experiment_contract.json; the reduced entrypoint validates it and inherits
+its exact solver, training, and context settings. The original full-grid
+command above remains available for archival work, not for the reduced run.
+
+```bash
+python -m experiments.reduced --dry-run
+python -m experiments.reduced --stage all --cores 15
+python -m analysis.report --reduced
+```
+
+The new entrypoint writes experiment_contract_reduced.json alongside the old
+contract, and uses the original policy IDs and cache paths. It reuses completed
+policy.json files, resumes existing selected MM checkpoints, and skips completed
+evaluation partitions. It never deletes excluded policies or modifies the old
+contract. Do not run the two entrypoints concurrently. The --dry-run option
+only reads the contracts and inventories existing files; it does not solve or
+write anything. Supply the same --out and --context paths as the original run
+if they differ from the defaults.
+
+The approved main matrix keeps all ten original scenarios, T0 only,
+DA-0 only (called DA in the manuscript), DA lambda = 0.1, 1 and mu = 0.125, 0.5.
+AT lambda = 0.1, 1, 5. Booked, Perfect advice and Hindsight are retained.
+This is 40 DA fits, 3 shared AT fits, 100 nominal evaluation partitions and
+171 stress partitions using the original stress scenarios and frozen displays.
+The selection was made after inspecting earlier outcomes and is retrospective.
+Previously completed excluded configurations remain available as exploratory
+sensitivity evidence, but they do not enter the reduced tables or trajectories.
+
+Use --stage train, evaluate or stress to run individual stages, and
+--extra-retry-seconds 3600 for additional evaluation retries if needed.
+The report command with --reduced --main-only generates nominal results
+without waiting for stress. Reduced reports are written in publication_reduced
+(or publication_reduced_main); they do not overwrite full-grid summaries.
+Existing policy files are trusted under the verified original contract.
+
+## Original full matrix and scientific specification
 
 - 78 training and 26 test weeks; features, response function, fixed roster, costs and regularization unchanged.
 - AT: lambda = 0.05, 0.1, 0.5, 1, 5. One LAD fit per lambda across all scenarios and rules.
