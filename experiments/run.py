@@ -66,13 +66,18 @@ def parse_args(argv=None):
     return a
 
 
-def prepare_output(args):
+def build_contract(args):
     spec = {k:v for k,v in vars(args).items() if k not in ("stage","context","out","extra_retry_seconds","cores","executor")}
     spec["scenarios"] = [list(s) for s in args.scenarios]
     spec.update(schema="paper_v3", context_sha256=plan_cache.sha(args.context.read_bytes()),
                 costs=[C_UNDER,C_OVER], rho=1, normalization="week", minimum_display=1,
                 initialization="AT with same lambda", validation="none")
-    path = args.out/"experiment_contract.json"
+    return spec
+
+
+def prepare_output(args, contract_name="experiment_contract.json"):
+    spec = build_contract(args)
+    path = args.out/contract_name
     if path.exists() and json.loads(path.read_text()) != spec:
         raise ValueError("Experiment settings changed; use a new output directory")
     save(path,spec)
@@ -90,7 +95,7 @@ def configurations(args):
     yield "BOOKED", None, None
     for lam in args.at_lambdas:
         yield "ACCURACY_TRAINED", lam, None
-    for method in ("DA-0","DA-1"):
+    for method in getattr(args, "da_methods", ("DA-0", "DA-1")):
         for lam in args.da_lambdas:
             for mu in args.mus:
                 yield method, lam, mu
@@ -429,10 +434,9 @@ def evaluate_all(ctx,X,args,stress=False):
                                                    components=len(rows[0]),blocks=len(rows[1]),cases=len(rows[2])))
 
 
-def main(argv=None):
-    args = parse_args(argv)
+def execute(args, contract_name="experiment_contract.json"):
     configure_model()
-    prepare_output(args)
+    prepare_output(args, contract_name)
     with args.context.open("rb") as stream:
         ctx = pickle.load(stream)
     if ctx["metadata"].get("schema") != "paper_v2":
@@ -448,6 +452,10 @@ def main(argv=None):
             evaluate_all(ctx,held,args)
         if args.stage in ("all","stress"):
             evaluate_all(ctx,held,args,stress=True)
+
+
+def main(argv=None):
+    execute(parse_args(argv))
 
 
 if __name__ == "__main__":
