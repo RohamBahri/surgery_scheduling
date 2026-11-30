@@ -16,7 +16,7 @@ python -m experiments.run --stage all --cores 15
 python -m analysis.report
 ```
 
-Stages: train, evaluate, stress, all. The same command resumes an interrupted run. Evaluation results are partitioned by scenario, response setting, planner and policy; completed partitions are skipped. Training checkpoints and cache files are reused. To run a development subset, specify a new --out directory and --scenarios, --ties, --at-lambdas, --da-lambdas, --mus. For longer retries of unresolved evaluation components, use --extra-retry-seconds 3600. The training MM budget and primary solver defaults are unchanged. --secondary-seconds defaults to 0.1; no secondary optimality proof is required. This is a best-effort wall-clock budget, including setup before the solve, not a hard operating-system deadline.
+Stages: train, evaluate, stress, all. The same command resumes an interrupted run. Evaluation results are partitioned by scenario, response setting, planner and policy; completed partitions are skipped. Training checkpoints and cache files are reused. To run a development subset, specify a new --out directory and --scenarios, --ties, --at-lambdas, --da-lambdas, --mus. For longer retries of unresolved evaluation components, use --extra-retry-seconds 3600. The training MM budget and primary solver defaults are unchanged. --secondary-seconds defaults to 5 seconds; no secondary optimality proof is required. This is a best-effort wall-clock budget, including setup before the solve, not a hard operating-system deadline.
 
 ## Matrix and scientific specification
 

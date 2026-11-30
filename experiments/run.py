@@ -48,7 +48,7 @@ def parse_args(argv=None):
     p.add_argument("--da-lambdas", nargs="+", type=float, default=[.05,.1,.5,1.])
     p.add_argument("--mus", nargs="+", type=float, default=[0.,.125,.5,2.])
     p.add_argument("--ties", nargs="+", choices=TIE_RULES, default=list(TIE_RULES))
-    p.add_argument("--secondary-seconds", type=float, default=.1)
+    p.add_argument("--secondary-seconds", type=float, default=5.)
     p.add_argument("--scenarios", nargs="+", help="Optional alpha:h pairs for development")
     a = p.parse_args(argv)
     a.scenarios = DEFAULT_SCENARIOS if a.scenarios is None else [tuple(map(float,s.split(":"))) for s in a.scenarios]

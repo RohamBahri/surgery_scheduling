@@ -60,7 +60,7 @@ def _tie_job(job):
 class PlannerCache:
     """One source-of-truth weekly planner, with feasible timeout handling."""
 
-    def __init__(self,root,cores,seconds, tie="T0", secondary_seconds=.1, executor=None):
+    def __init__(self,root,cores,seconds, tie="T0", secondary_seconds=5., executor=None):
         self.root=Path(root)/"plans_primary"
         self.cores=max(1,int(cores))
         self.seconds=float(seconds)
