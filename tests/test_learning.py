@@ -7,7 +7,7 @@ from surgery.learning import (C_OVER, C_UNDER, KAPPA, ResponseDC, DCObjective,
 
 
 def toy_week():
-    from surgery.weekly_data import Week
+    from surgery.instances import Week
     return Week("TGH","2012-01-02",((0,"OR1"),(0,"OR2")),
         np.array([101,102,103]),("S1",),
         np.zeros(3,dtype=int),np.zeros(3,dtype=int),
@@ -191,7 +191,7 @@ def test_vf_exact_epigraph_qp_matches_dc_on_joint_features():
 
 def test_fast_planned_cost_matches_current_weekly_evaluate_exactly():
     from surgery.learning import planned_cost_fast
-    from surgery.weekly_planner import evaluate
+    from surgery.schedule import evaluate
     c=toy_week()
     rng=np.random.default_rng(2101)
     for z in ([0,0,0],[0,1,1],[1,0,1],[1,1,1]):
@@ -277,7 +277,7 @@ def test_perfect_advice_respects_asymmetric_positive_interval():
 
 
 def test_lad_is_behavior_blind():
-    from pilot.policy_training import lad_start
+    from surgery.learning import lad_start
     X = np.column_stack([np.ones(5),np.arange(-2.,3.)])
     error = 40.+2.*X[:,1]
     w, status = lad_start(X,error,lam=0.,weeks=1,box=100.)
@@ -289,7 +289,7 @@ def test_lad_is_behavior_blind():
 
 
 def test_cost_ratio_invariance_and_surrogate_decomposition():
-    from surgery.weekly_planner import loads, evaluate
+    from surgery.schedule import loads, evaluate
     from itertools import product
     c=toy_week()
     rng=np.random.default_rng(22)
@@ -317,7 +317,7 @@ def test_cost_ratio_invariance_and_surrogate_decomposition():
 
 def test_mm_does_not_accept_uncertified_improvement(tmp_path, monkeypatch):
     from surgery import learning as nl
-    from surgery.weekly_planner import evaluate
+    from surgery.schedule import evaluate
     c=toy_week()
     X=np.ones((c.n,1))
     mapping=ResponseDC(c.booked,.8,30.)

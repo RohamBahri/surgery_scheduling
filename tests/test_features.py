@@ -2,9 +2,9 @@
 import numpy as np
 import pytest
 
-from surgery.weekly_data import Week
+from surgery.instances import Week
 from surgery.features import STRUCTURAL_NAMES, structural_features, standardize_features
-from pilot.experiment import feature_matrices
+from experiments.run import feature_matrices
 
 
 def sample():

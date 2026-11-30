@@ -1,7 +1,7 @@
 """Synthetic workbook test of the UHN-only cohort preparation stage."""
 import pandas as pd
 
-from pilot.prepare_data import prepare
+from experiments.prepare import prepare
 
 
 def test_prepare_from_single_workbook(tmp_path):

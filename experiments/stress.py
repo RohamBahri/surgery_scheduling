@@ -1,6 +1,6 @@
 """Evaluate frozen displays under altered actual responses; never refit."""
-from pilot import experiment as exp
-from pilot import policy_training as training
+from experiments import run as exp
+from experiments import cache as plan_cache
 
 
 def stress_settings(scenarios):
@@ -19,7 +19,7 @@ def stress_settings(scenarios):
 
 
 def stress(ctx, X, args):
-    cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
+    cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
     written = False
     for nominal, settings in stress_settings(args.scenarios):
         scores, displays = exp.frozen_displays(ctx, X, args, nominal)

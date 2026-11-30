@@ -2,10 +2,10 @@
 import numpy as np
 import pytest
 
-from surgery.weekly_data import Week
-from surgery.weekly_planner import loads, evaluate
+from surgery.instances import Week
+from surgery.schedule import loads, evaluate
 from surgery.learning import ResponseDC, mm_vf
-from pilot.operational_audit import necessary_peak_bounds, audit_policy
+from analysis.audit import necessary_peak_bounds, audit_policy
 
 
 def example():
@@ -41,7 +41,7 @@ def test_necessary_capacity_and_eligibility_lower_bounds():
 
 
 def test_operational_audit_reports_confirmed_avoidable_peak(tmp_path,monkeypatch):
-    from pilot import operational_audit as audit
+    from analysis import audit
     w=example()
     monkeypatch.setattr(audit,"solve_minimum_peak",
         lambda *a,**k:dict(min_peak_lb=700.,min_peak_ub=700.,
@@ -92,7 +92,7 @@ def test_primary_cost_without_secondary_objective_when_gurobi_available():
         probe.dispose()
     except gp.GurobiError:
         pytest.skip("No working Gurobi license")
-    from surgery.schedule_solver import solve_week
+    from surgery.solver import solve_week
     w=example()
     out=solve_week(w,w.booked,seconds=40.,threads=1)
     assert out.complete,(out.status,out.primary_status)

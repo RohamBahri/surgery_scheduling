@@ -30,7 +30,7 @@ def structural_features(items, booked, history, *, capacity=480.,
     hard clipping while remaining finite and monotone.
     """
     if turnover is None:
-        from surgery.weekly_planner import TURNOVER
+        from surgery.schedule import TURNOVER
         turnover=float(TURNOVER)
     b=np.asarray(booked,float)
     h=np.asarray(history,float)

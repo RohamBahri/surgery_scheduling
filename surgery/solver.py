@@ -1,6 +1,6 @@
 """Certified primary-cost weekly scheduling solver.
 
-The mathematical model and realized-cost evaluation live in weekly_planner;
+The mathematical model and realized-cost evaluation live in schedule;
 this module strengthens its MILP and certifies deployed assignments.
 """
 import math
@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .weekly_planner import (
+from .schedule import (
     CAPACITY, TURNOVER, OVERTIME, _cost, _assignment,
     _feasible_duration, _check_reconstruction,
     evaluate,
@@ -18,7 +18,7 @@ from .weekly_planner import (
 
 def mandatory_slots(week):
     """Exactly forced-open physical room-days implied by surgeon-day retention."""
-    from .weekly_planner import RELAX_REQUIRED_DAYS
+    from .schedule import RELAX_REQUIRED_DAYS
     # A surgeon with exactly one eligible slot necessarily uses that slot
     # even when historical weekday-retention constraints are relaxed.
     forced={int(arcs[0]) for s,arcs in enumerate(week.allowed)
@@ -34,7 +34,7 @@ def mandatory_slots(week):
 
 def _model(week, seconds, threads):
     """Exact original Gurobi MILP with valid extended-formulation strengthening."""
-    from .weekly_planner import _model as base_model
+    from .schedule import _model as base_model
     m, x, used, by_room = base_model(week, seconds, threads)
     for i in range(week.n):
         for j in week.allowed[int(week.surgeon[i])]:

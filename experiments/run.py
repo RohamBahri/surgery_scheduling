@@ -9,13 +9,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from pilot import policy_training as training
-from pilot.policy_runner import DEFAULT_CONTEXT, configure_model
-from surgery.learning import (DCObjective, ResponseDC, accuracy_display,
+from experiments import cache as plan_cache
+from experiments.config import DEFAULT_CONTEXT, configure_model
+from surgery.learning import (lad_start, DCObjective, ResponseDC, accuracy_display,
                               perfect_display, response, pdca, mm_vf)
 from surgery.costs import C_OVER, C_UNDER, KAPPA
 from surgery.features import structural_features, standardize_features
-from surgery.weekly_planner import CAPACITY, evaluate, loads
+from surgery.schedule import CAPACITY, evaluate, loads
 
 METHODS = ("BOOKED", "ACCURACY_TRAINED", "RESPONSE_AWARE", "DECISION_AWARE",
            "PERFECT_ADVICE", "HINDSIGHT")
@@ -25,7 +25,7 @@ LEARNED = METHODS[1:4]
 DEFAULT_SCENARIOS = [(0.3, 15), (0.5, 20), (0.5, 30), (0.5, 60), (0.5, 90),
                      (0.8, 20), (0.8, 30), (0.8, 45), (0.8, 60), (0.8, 90)]
 TUNING_SCENARIO = (.8, 60.)
-save = training.save
+save = plan_cache.save
 
 
 def scenario_id(alpha, h):
@@ -72,7 +72,7 @@ def parse_args(argv=None):
 def prepare_output(args):
     spec = {k: v for k, v in vars(args).items() if k not in ("stage", "context", "out", "extra_retry_seconds")}
     spec["scenarios"] = [list(s) for s in args.scenarios]
-    spec.update(schema="paper_v2", context_sha256=training.sha(args.context.read_bytes()),
+    spec.update(schema="paper_v2", context_sha256=plan_cache.sha(args.context.read_bytes()),
                 costs=[C_UNDER, C_OVER], tuning_scenario=list(TUNING_SCENARIO),
                 rho=1, normalization="week", minimum_display=1)
     path = args.out / "experiment_contract.json"
@@ -131,7 +131,7 @@ def fit_accuracy(ctx, X, lam, args, root):
     if path.exists():
         return np.asarray(json.loads(path.read_text())["weights"], float)
     data = ctx["fit"]
-    w, status = training.lad_start(X, data["actual"]-data["booked"], lam,
+    w, status = lad_start(X, data["actual"]-data["booked"], lam,
                                    week_count(ctx["train"]), args.radius)
     if w is None:
         raise RuntimeError(f"LAD failed: {status}")
@@ -156,7 +156,7 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cv=False,
         w = np.asarray(result["weights"], float)
         save(root / "training.json", result)
     elif method == "DECISION_AWARE":
-        cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
+        cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
         def oracle(items, durations, k):
             return cache.solve(items, durations, f"{root.name}_mm{k}")
         result = mm_vf(ctx["train"], b, X, mapping, actual, start=start, root=root,
@@ -211,7 +211,7 @@ def solve_with_retry(cache, items, durations, tag, args):
         unresolved = [(key, c, rows) for key, c, rows in items if not plans[key]["complete"]]
         if not unresolved:
             break
-        retry = training.PlannerCache(args.out, args.cores, seconds)
+        retry = plan_cache.PlannerCache(args.out, args.cores, seconds)
         plans.update(retry.solve(unresolved, durations, f"{tag}_retry_{seconds:g}s"))
     failed = [key for key, _, _ in items if not plans[key]["complete"]]
     if failed:
@@ -232,7 +232,7 @@ def policy_root(args, scenario, method):
 
 def train_all(ctx, X, args, selected):
     at = fit_accuracy(ctx, X, selected["ACCURACY_TRAINED"]["lam"], args, args.out/"accuracy")
-    cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
+    cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
     actual = ctx["fit"]["actual"]
     plans = solve_with_retry(cache, ctx["train"], actual, "training_hindsight", args)
     hindsight = sum(evaluate(c, plans[key]["assignment"], c.actual)["overtime"]
@@ -374,7 +374,7 @@ def write_rows(path, rows, append=False):
 
 
 def evaluate_all(ctx, X, args):
-    cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
+    cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
     for j, scenario in enumerate(args.scenarios):
         scores, displays = frozen_displays(ctx, X, args, scenario)
         rows = evaluation_rows(ctx, args, scenario, scores, displays, scenario, cache)
@@ -393,7 +393,7 @@ def main(argv=None):
         raise ValueError("Prepare a fresh paper_v2 context")
     X, held = feature_matrices(ctx)
     if args.stage in ("all", "cv"):
-        from pilot.tune import tune
+        from experiments.tune import tune
         tune(ctx, args)
     if args.stage in ("all", "train"):
         selected = json.loads((args.out/"selected_hyperparameters.json").read_text())
@@ -401,7 +401,7 @@ def main(argv=None):
     if args.stage in ("all", "evaluate"):
         evaluate_all(ctx, held, args)
     if args.stage in ("all", "stress"):
-        from pilot.response_stress import stress
+        from experiments.stress import stress
         stress(ctx, held, args)
 
 

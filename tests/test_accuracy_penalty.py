@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 from scipy import sparse
-from surgery import weekly_planner as weekly
-from surgery import schedule_solver as scheduler
+from surgery import schedule as weekly
+from surgery import solver as scheduler
 from surgery.learning import DCObjective, ResponseDC
 
 def test_displayed_accuracy_loss_exactly_matches_dc_difference():
@@ -51,7 +51,7 @@ def test_quadratic_solver_includes_displayed_accuracy_if_licensed():
 
 
 def test_relaxed_retention_allows_empty_observed_day(monkeypatch):
-    from surgery.weekly_data import Week
+    from surgery.instances import Week
     wk=Week("TGH","2012-01-02",((0,"OR1"),(2,"OR2")),
         np.array([10,11]),("S1",),np.array([0,0]),
         np.array([0,1]),((0,1),),((0,2),),

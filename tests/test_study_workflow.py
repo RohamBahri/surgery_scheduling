@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 import pytest
-from pilot.prepare_data import assemble_components
+from experiments.prepare import assemble_components
 from surgery.learning import response, ResponseDC, accuracy_display
 
 def test_assemble_components_partitions_single_dataset():

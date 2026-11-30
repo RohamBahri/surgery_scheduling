@@ -13,9 +13,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from pilot.experiment import METHODS, METHOD_NAMES
-from pilot.policy_runner import DEFAULT_CONTEXT
-from analysis.inference import paired_analysis
+from experiments.run import METHODS, METHOD_NAMES
+from experiments.config import DEFAULT_CONTEXT
+from analysis.comparisons import paired_analysis
 
 
 def json_safe(value):
@@ -216,7 +216,7 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
     if set(components.method) != set(METHODS):
         raise ValueError("Expected all six methods and references")
     check_coverage(components)
-    from pilot.experiment import scenario_id
+    from experiments.run import scenario_id
     expected_scenarios = {scenario_id(*pair) for pair in contract["scenarios"]}
     observed_scenarios = set(components.scenario)
     if observed_scenarios != expected_scenarios:
@@ -245,7 +245,7 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
     stress = run/"stress_component_results.csv"
     numbers["stress_status"] = "not requested" if main_only else "not available"
     if stress.exists() and not main_only:
-        from pilot.response_stress import stress_settings
+        from experiments.stress import stress_settings
         rows = read_csv(stress)
         expected = {(scenario_id(*nominal), label)
                     for nominal, settings in stress_settings([tuple(p) for p in contract["scenarios"]])

@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from . import weekly_planner as _planner
+from . import schedule as _planner
 
 import numpy as np
 from scipy import sparse
+from scipy.optimize import linprog
 
 from .costs import C_OVER, C_UNDER, KAPPA
 CAPACITY = 480.
@@ -79,7 +80,7 @@ def room_matrix(items, plans, n_cases):
     for key,c,rows in items:
         z=np.asarray(plans[key],int)
         rows=np.asarray(rows,int)
-        from surgery.weekly_planner import loads
+        from surgery.schedule import loads
         loads(c,z,c.booked) # inspect eligibility and required day retention
         if len(rows)!=c.n:
             raise AssertionError("Component rows incomplete")
@@ -454,7 +455,7 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
         d = response_map.reviewed(X @ theta)
         candidates = solve_plans(items, d, outer)
         selected, gap, planned, realized = {}, 0., 0., 0.
-        from .weekly_planner import loads
+        from .schedule import loads
         for key, c, rows in items:
             candidate = candidates[key]
             z = candidate["assignment"]
@@ -510,3 +511,30 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
         if state["status"] != "RUNNING":
             break
     return state
+
+
+def lad_start(X,errors,lam,weeks,box):
+    """Sparse, globally solved regularized LAD LP (not an untested guess)."""
+    n,p=X.shape
+    X=sparse.csr_matrix(X)
+    I=sparse.eye(n,format="csr")
+    Z=sparse.csr_matrix((n,p))
+    # variables (w[0:p],t[0:n],v[0:p]); t>=|errors-Xw|,
+    # v>=|w|; do not regularize intercept.
+    E=sparse.eye(p,format="csr")
+    empty=sparse.csr_matrix((p,n))
+    A=sparse.vstack((
+        sparse.hstack((-X,-I,Z)),
+        sparse.hstack((X,-I,Z)),
+        sparse.hstack((E,empty,-E)),
+        sparse.hstack((-E,empty,-E))
+        ),format="csr")
+    b=np.r_[-errors,errors,np.zeros(2*p)]
+    c=np.r_[np.zeros(p),np.full(n,1./weeks),
+             np.r_[0.,np.full(p-1,lam)]]
+    result=linprog(c,A_ub=A,b_ub=b,bounds=(
+              [(-box,box)]*p+[(0,None)]*(n+p)),
+              method="highs",options={"time_limit":900.})
+    return (np.asarray(result.x[:p],float) if result.success else None,
+            dict(success=bool(result.success),status=int(result.status),
+                 message=str(result.message)))

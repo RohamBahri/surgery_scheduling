@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from pilot.experiment import METHODS
+from experiments.run import METHODS
 
 
 def paired_analysis(weekly, output, bootstrap=False):

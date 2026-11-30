@@ -4,9 +4,9 @@ import pickle
 import numpy as np
 import pandas as pd
 import pytest
-from pilot import experiment
-from pilot.prepare_data import make_context
-from surgery.weekly_data import Week
+from experiments import run as experiment
+from experiments.prepare import make_context
+from surgery.instances import Week
 
 def gurobi_available():
     try:

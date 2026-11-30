@@ -7,7 +7,7 @@ import os
 
 import numpy as np
 
-from .weekly_data import Week
+from .instances import Week
 
 CAPACITY = 480.
 TURNOVER = float(os.environ.get('SURGERY_TURNOVER_MINUTES', '0'))

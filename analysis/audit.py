@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from surgery.weekly_planner import CAPACITY, loads
+from surgery.schedule import CAPACITY, loads
 
 
 def necessary_peak_bounds(week, duration):
@@ -21,7 +21,7 @@ def necessary_peak_bounds(week, duration):
     d=np.asarray(duration,float)
     if len(d)!=week.n or np.any(d<=0) or not np.isfinite(d).all():
         raise ValueError("Invalid durations for operational audit")
-    from surgery.weekly_planner import TURNOVER
+    from surgery.schedule import TURNOVER
     aggregate=float((d.sum()+TURNOVER*max(0,week.n-week.k))/week.k)
     eligible=[frozenset(int(j) for j in arcs) for arcs in week.allowed]
     candidates=set(eligible)
@@ -59,7 +59,7 @@ def solve_minimum_peak(week,duration,*,seconds=60.,threads=1):
     """
     from gurobipy import GRB
     import gurobipy as gp
-    from surgery.weekly_planner import _model, _assignment, TURNOVER
+    from surgery.schedule import _model, _assignment, TURNOVER
     d=np.asarray(duration,float)
     week.validate()
     original_peak=float(loads(week,week.original,d).max())
@@ -119,7 +119,7 @@ def audit_policy(items,durations,plans,folder,*,seconds=60.,threshold=720.):
                  over_720_room_days=int(np.sum(p>720.)),
                  **bound)
         if chosen>threshold or actual_peak>threshold:
-            from surgery.weekly_planner import TURNOVER
+            from surgery.schedule import TURNOVER
             payload=repr((key,seconds,d.tolist(),float(TURNOVER),
                           "minpeak_turnover_v2")).encode()
             cache=folder/(hashlib.sha256(payload).hexdigest()+".json")
@@ -148,7 +148,7 @@ def audit_policy(items,durations,plans,folder,*,seconds=60.,threshold=720.):
         # could be reduced with hindsight. It is never used in learning or
         # deployment and cannot be interpreted as a prospective improvement.
         if actual_peak>threshold:
-            from surgery.weekly_planner import TURNOVER
+            from surgery.schedule import TURNOVER
             tag=repr((key,seconds,week.actual.tolist(),float(TURNOVER),
                       "minpeak_actual_turnover_v2")).encode()
             cache=folder/(hashlib.sha256(tag).hexdigest()+".json")
@@ -169,7 +169,7 @@ def audit_policy(items,durations,plans,folder,*,seconds=60.,threshold=720.):
                 hindsight["min_peak_lb"]>CAPACITY+1e-4)
         entries.append(out)
     flagged=[e for e in entries if "min_peak_lb" in e]
-    from surgery.weekly_planner import TURNOVER
+    from surgery.schedule import TURNOVER
     output=dict(model="fixed_roster",turnover_minutes=float(TURNOVER),
                 flag_threshold_minutes=float(threshold),
                 total_instances=len(entries),

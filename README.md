@@ -2,6 +2,15 @@
 
 One dataset, three learned policies (Accuracy-trained, Response-aware, Decision-aware), and three references (Booked, Perfect advice, Hindsight). The fixed roster, eligibility reconstruction and common structural features are unchanged. Scheduling now returns a certified primary-cost optimum without a secondary objective.
 
+## Code layout
+
+- `surgery/`: cohort and features, weekly instances, scheduling model, solver, learning objectives and optimization.
+- `experiments/`: data preparation (`prepare.py`), configuration (`config.py`), orchestration (`run.py`), tuning (`tune.py`), planner cache (`cache.py`), and behavioral stress tests (`stress.py`).
+- `analysis/`: publication report (`report.py`), paired comparisons (`comparisons.py`), and operational audit (`audit.py`).
+- `tests/`: regression tests.
+
+The former `surgery.weekly_data` module is a compatibility import for the `Week` class serialized in existing context pickles. New code uses `surgery.instances`.
+
 ## Run
 
 Use Python and the dependencies in requirements-lock.txt, with a working full Gurobi license for the real study. Keep the workbook and all generated artifacts outside version control.
@@ -10,15 +19,15 @@ Use Python and the dependencies in requirements-lock.txt, with a working full Gu
 python -m pip install -r requirements-lock.txt
 python -m pip install -e . --no-deps
 python -m pytest -q
-python -m pilot.prepare_data --workbook /path/to/UHNOperating_RoomScheduling2011-2013.xlsx
-python -m pilot.experiment --stage cv --cores 15
-python -m pilot.experiment --stage train --cores 15
-python -m pilot.experiment --stage evaluate --cores 15
-python -m pilot.experiment --stage stress --cores 15
+python -m experiments.prepare --workbook /path/to/UHNOperating_RoomScheduling2011-2013.xlsx
+python -m experiments.run --stage cv --cores 15
+python -m experiments.run --stage train --cores 15
+python -m experiments.run --stage evaluate --cores 15
+python -m experiments.run --stage stress --cores 15
 python -m analysis.report
 ```
 
-Use `--stage all` to combine the four experiment stages. `--help` lists the settings. Keep the same settings and output directory when resuming. The default directory is `artifacts/paper_v2`; old contexts and checkpoints are incompatible. Time a development run in a separate directory with a small candidate grid before committing to the full search. The final test outcomes must not select settings.
+Use `--stage all` to combine the four experiment stages. `--help` lists the settings. Keep the same settings and output directory when resuming. The default directory is `artifacts/paper_v2`. The module renaming preserves existing `paper_v2` contexts and checkpoints; earlier experiment schemas remain incompatible. Time a development run in a separate directory with a small candidate grid before committing to the full search. The final test outcomes must not select settings.
 
 ## Scientific specification
 
@@ -44,8 +53,8 @@ The cohort and evaluation are retrospective. Historical results have been examin
 Keep the original run directory, context, and options. For a component still uncertified after the original 900-second retry, use an extra time limit without changing the experiment contract:
 
 ```bash
-python -m pilot.experiment --stage evaluate --extra-retry-seconds 3600
-python -m pilot.experiment --stage stress --extra-retry-seconds 3600
+python -m experiments.run --stage evaluate --extra-retry-seconds 3600
+python -m experiments.run --stage stress --extra-retry-seconds 3600
 python -m analysis.report
 ```
 
@@ -57,9 +66,9 @@ Already certified plans at the original limits are reused; only unresolved compo
 For a completed set of learned policies, keep the same original settings and directory and run only:
 
 ```bash
-python -m pilot.experiment --stage evaluate --cores 15
+python -m experiments.run --stage evaluate --cores 15
 python -m analysis.report --main-only
-python -m pilot.experiment --stage stress --cores 15
+python -m experiments.run --stage stress --cores 15
 python -m analysis.report
 ```
 

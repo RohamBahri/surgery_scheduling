@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import numpy as np
 import pytest
-from pilot import experiment as exp
+from experiments import run as exp
 
 def test_default_scenarios_and_immutable_contract(tmp_path):
     context=tmp_path/"context.pkl"
@@ -26,7 +26,7 @@ def test_accuracy_fit_is_training_only_and_reusable(tmp_path,monkeypatch):
     def fit(*args):
         calls.append(args)
         return np.array([0.,2.]),{"success":True}
-    monkeypatch.setattr(exp.training,"lad_start",fit)
+    monkeypatch.setattr(exp,"lad_start",fit)
     args=SimpleNamespace(radius=100.)
     first=exp.fit_accuracy(ctx,X,.1,args,tmp_path)
     second=exp.fit_accuracy(ctx,X,.1,args,tmp_path)
@@ -58,7 +58,7 @@ def test_extra_retry_reuses_contract_and_only_retries_failures(tmp_path, monkeyp
             keys = [key for key, _, _ in items]
             calls.append((self.seconds, keys))
             return {key: {"complete": key=="a" or self.seconds>=3600} for key in keys}
-    monkeypatch.setattr(exp.training, "PlannerCache", Cache)
+    monkeypatch.setattr(exp.plan_cache, "PlannerCache", Cache)
     plans = exp.solve_with_retry(Cache(None, 1, 300),
         [("a", None, np.array([0])), ("b", None, np.array([1]))],
         np.array([10.,20.]), "test", args)
@@ -105,28 +105,28 @@ def test_migrate_frozen_policies_and_archive_only_evaluation(tmp_path):
 def test_primary_cache_compatibility(tmp_path, monkeypatch):
     """Existing paper_v2_primary checkpoints must survive code-only cleanup."""
     import json
-    from surgery import weekly_planner
-    from surgery.weekly_data import Week
+    from surgery import schedule
+    from surgery.instances import Week
     from surgery.costs import C_OVER, C_UNDER
-    from pilot import policy_training as training
+    from experiments import cache as plan_cache
 
     c = Week("TGH", "2013-01-07", ((0, "OR1"),), np.array([1]), ("S1",),
              np.array([0]), np.array([0]), ((0,),), ((0,),),
              np.array([120.]), np.array([140.]), ()).validate()
     key = "toy"
     d = c.booked
-    cache = training.PlannerCache(tmp_path, 1, 300)
+    cache = plan_cache.PlannerCache(tmp_path, 1, 300)
     structure = repr((str(key), c.slots, c.case_ids.tolist(),
         c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
         300., "paper_v2_primary", C_OVER, C_UNDER,
-        weekly_planner.TURNOVER, weekly_planner.RELAX_REQUIRED_DAYS))
-    signature = training.sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
+        schedule.TURNOVER, schedule.RELAX_REQUIRED_DAYS))
+    signature = plan_cache.sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
     path = tmp_path / "plans_primary" / (signature + ".json")
     result = dict(assignment=[0], complete=True, status="OPTIMAL_PRIMARY",
                   cost=360., bound=360.)
-    training.save(path, dict(signature=signature, result=result))
+    plan_cache.save(path, dict(signature=signature, result=result))
 
     def forbidden(job):
         raise AssertionError("Existing plan should be reused")
-    monkeypatch.setattr(training, "_plan_job", forbidden)
+    monkeypatch.setattr(plan_cache, "_plan_job", forbidden)
     assert cache.solve([(key, c, np.array([0]))], d, "compatibility") == {key: result}

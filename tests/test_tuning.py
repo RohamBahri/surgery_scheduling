@@ -1,9 +1,9 @@
 """Cross-validation folds rebuild the offline feature encoder."""
 import numpy as np
 import pandas as pd
-from pilot.prepare_data import make_context
-from pilot.tune import fold_contexts
-from surgery.weekly_data import Week
+from experiments.prepare import make_context
+from experiments.tune import fold_contexts
+from surgery.instances import Week
 
 def sample():
     weeks=pd.date_range("2012-01-02",periods=5,freq="W-MON")

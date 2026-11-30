@@ -8,11 +8,11 @@ import sys
 import numpy as np
 import pandas as pd
 
-from pilot import experiment as exp
-from pilot import policy_training as training
-from pilot.prepare_data import make_context
+from experiments import run as exp
+from experiments import cache as plan_cache
+from experiments.prepare import make_context
 from surgery.learning import accuracy_display, ResponseDC
-from surgery.weekly_planner import evaluate
+from surgery.schedule import evaluate
 
 
 def fold_contexts(ctx, folder):
@@ -48,7 +48,7 @@ def tune(ctx, args):
     folds = list(fold_contexts(ctx, directory))
     matrices = [exp.feature_matrices(c) for c in folds]
     scenario = exp.TUNING_SCENARIO
-    cache = training.PlannerCache(args.out, args.cores, args.plan_seconds)
+    cache = plan_cache.PlannerCache(args.out, args.cores, args.plan_seconds)
     selected, records, starts, scores = {}, [], {}, {}
 
     def candidate(method, lam, mu, index):

@@ -3,8 +3,8 @@ import numpy as np
 import pandas as pd
 import pytest
 from analysis.report import descriptive_statistics, booking_error_table, summarize, ADDITIVE, check_coverage
-from analysis.inference import paired_analysis
-from pilot.experiment import METHODS
+from analysis.comparisons import paired_analysis
+from experiments.run import METHODS
 
 def test_descriptives_pool_training_and_evaluation(tmp_path):
     cases = pd.DataFrame({

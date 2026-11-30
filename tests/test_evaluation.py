@@ -1,9 +1,9 @@
 """Shared response and detailed evaluation outputs without an optimizer."""
 from types import SimpleNamespace
 import numpy as np
-from pilot import experiment as exp
-from surgery.weekly_data import Week
-from surgery.weekly_planner import evaluate
+from experiments import run as exp
+from surgery.instances import Week
+from surgery.schedule import evaluate
 
 def test_evaluate_uncapped_AT_and_frozen_scenario(tmp_path,monkeypatch):
     b=np.array([100.,100.])

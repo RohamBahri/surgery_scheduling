@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from surgery.data import Encoder, build_cohort, split_weeks
-from surgery.weekly_data import build_weeks, performed_events
+from surgery.instances import build_weeks, performed_events
 
 
 def assemble_components(cohort, events, part):
