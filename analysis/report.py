@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
-from experiments.run import METHODS, METHOD_NAMES, configurations, evaluation_settings, result_root, result_complete
+from experiments.run import METHODS, METHOD_NAMES, configurations, evaluation_settings, result_root, result_complete, policy_root
 from experiments.config import DEFAULT_CONTEXT
 from analysis.comparisons import paired_analysis
 
@@ -205,8 +205,12 @@ def main_figures(summary, figures):
         save_figure(fig,figures,f"disturbance_regret_{scenario}_{tie}")
 
 
-def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=False):
-    contract = json.loads((run/"experiment_contract.json").read_text())
+def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=False, reduced=False):
+    from experiments.reduced import CONTRACT
+    contract = json.loads((run/(CONTRACT if reduced else "experiment_contract.json")).read_text())
+    if reduced and contract.get("da_methods") != ["DA-0"]:
+        raise ValueError("Expected the approved reduced DA-0 experiment")
+    report_root = output if reduced else run
     if contract.get("schema")!="paper_v3":
         raise ValueError("Expected a paper_v3 factorial run")
     args = SimpleNamespace(**contract,out=run)
@@ -249,7 +253,7 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
                      for rows in (weekly,summary,hospital))
     weekly,summary,hospital = aggregate(False)
     for name,table in (("weekly_results",weekly),("main_results",summary),("hospital_results",hospital)):
-        table.to_csv(run/f"{name}.csv",index=False)
+        table.to_csv(report_root/f"{name}.csv",index=False)
         table.to_csv(tables/f"{name}.csv",index=False)
     paired_analysis(weekly,tables,bootstrap)
     main_figures(summary,figures)
@@ -261,16 +265,21 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
         w,s,h = aggregate(True)
         for name,table in (("stress_weekly",w),("stress_summary",s),("stress_hospital",h)):
             if not table.empty:
-                table.to_csv(run/f"{name}.csv",index=False)
+                table.to_csv(report_root/f"{name}.csv",index=False)
         numbers["stress_status"]="complete"
     trajectory=[]
-    for path in sorted(run.glob("policies/*/*/DA-*/training.json")):
+    paths = [policy_root(args, scenario, method, lam, mu, tie)/"training.json"
+             for scenario in args.scenarios for tie in args.ties
+             for method, lam, mu in configurations(args) if method in ("DA-0", "DA-1")]
+    for path in sorted(paths):
+        if not path.is_file():
+            raise ValueError(f"Missing training history: {path}")
         result=json.loads(path.read_text())
         for row in result["history"]+[dict(result["final"],outer=len(result["history"])+1)]:
             trajectory.append(dict(scenario=path.parents[2].name,tie=path.parents[1].name,
                 policy=path.parent.name,**{k:v for k,v in row.items() if k not in ("inner","weights")}))
     if trajectory:
-        pd.DataFrame(trajectory).to_csv(run/"training_trajectories.csv",index=False)
+        pd.DataFrame(trajectory).to_csv(report_root/"training_trajectories.csv",index=False)
     (output/"numbers.json").write_text(json.dumps(json_safe(numbers),indent=2,allow_nan=False))
     print(f"Generated tables and figures in {output}",flush=True)
 
@@ -282,9 +291,11 @@ def main():
     parser.add_argument("--out",type=Path)
     parser.add_argument("--bootstrap",action="store_true")
     parser.add_argument("--main-only",action="store_true")
+    parser.add_argument("--reduced",action="store_true",help="Report only the reduced contract")
     args=parser.parse_args()
-    report(args.run,args.context,args.out or args.run/("publication_main" if args.main_only else "publication"),
-           args.bootstrap,args.main_only)
+    default = ("publication_reduced" if args.reduced else "publication") + ("_main" if args.main_only else "")
+    report(args.run,args.context,args.out or args.run/default,
+           args.bootstrap,args.main_only,args.reduced)
 
 
 if __name__=="__main__":
