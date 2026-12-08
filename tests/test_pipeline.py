@@ -22,7 +22,7 @@ def gurobi_available():
         return False
 
 @pytest.mark.skipif(not gurobi_available(), reason="Gurobi license unavailable")
-def test_one_scenario_complete_training_and_reporting(tmp_path):
+def test_one_scenario_complete_training_and_reporting(tmp_path,monkeypatch):
     def dataset(start,n,offset):
         weeks=pd.date_range(start,periods=n,freq="W-MON")
         frame=pd.DataFrame(dict(case_id=np.arange(2*n)+offset,date=weeks.repeat(2),
@@ -63,3 +63,34 @@ def test_one_scenario_complete_training_and_reporting(tmp_path):
     assert (output/"figures"/"figure1_booking_errors.svg").exists()
     assert (output/"figures"/"figure2_cost_and_disturbance.svg").exists()
     assert len(pd.read_csv(output/"tables"/"all_configurations.csv"))==5
+
+
+    # Exercise the read-only archive layout with the same certified partitions.
+    import shutil
+    from analysis import paper
+    archive=tmp_path/"archive"
+    for method,lam,mu in experiment.configurations(args):
+        scenario=args.scenarios[0]
+        sid=experiment.scenario_id(*scenario)
+        pid=experiment.policy_id(method,lam,mu)
+        archive_pid=pid.replace("DA_l","DA-0_l",1) if method=="DA" else pid
+        source=experiment.result_root(args,scenario,method,lam,mu)
+        target=archive/"evaluation"/"nominal"/sid/"nominal"/"T0"/archive_pid
+        shutil.copytree(source,target)
+        marker=json.loads((target/"complete.json").read_text())
+        marker["policy"]=archive_pid
+        (target/"complete.json").write_text(json.dumps(marker))
+        components=pd.read_csv(target/"components.csv.gz")
+        components["policy"]=archive_pid
+        if method=="DA":
+            components["method"]="DA-0"
+            shutil.copytree(experiment.policy_root(args,scenario,method,lam,mu),
+                            archive/"policies"/sid/"T0"/archive_pid)
+        components.to_csv(target/"components.csv.gz",index=False)
+    monkeypatch.setattr(paper,"parse_args",lambda argv:args)
+    archive_output=tmp_path/"archive_paper"
+    paper.report(archive,archive_output,cohort,archive=True)
+    pd.testing.assert_frame_equal(pd.read_csv(output/"tables"/"table1.csv"),
+                                  pd.read_csv(archive_output/"tables"/"table1.csv"))
+    with pytest.raises(ValueError,match="outside"):
+        paper.report(archive,archive/"paper",cohort,archive=True)

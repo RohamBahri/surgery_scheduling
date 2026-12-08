@@ -97,10 +97,8 @@ def standardize_features(raw, scaler=None):
     raw=np.asarray(raw,float)
     if raw.ndim!=2:
         raise ValueError("Structural features must be a matrix")
-    if raw.shape[1]==0:
-        if scaler is not None and any(len(np.asarray(x)) for x in scaler):
-            raise ValueError("Nonempty scaler for case-only feature schema")
-        return raw.copy(),(np.empty(0),np.empty(0))
+    if raw.shape[1]!=len(STRUCTURAL_NAMES):
+        raise ValueError("Expected the six structural features")
     if scaler is None:
         mu=raw.mean(axis=0)
         measured=raw.std(axis=0)

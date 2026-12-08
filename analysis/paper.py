@@ -168,6 +168,8 @@ def read_partition(root, scenario, method, lam, mu, archive=False):
             or not frame.policy.eq(source_pid).all()
             or not frame.scenario.eq(scenario_id(*scenario)).all()
             or not frame.alpha.eq(scenario[0]).all() or not frame.h.eq(scenario[1]).all()
+            or not (frame.lam.isna().all() if lam is None else frame.lam.eq(lam).all())
+            or not (frame.mu.isna().all() if mu is None else frame.mu.eq(mu).all())
             or marker["components"]!=len(frame) or marker["cases"]!=int(frame.cases.sum())
             or marker["blocks"]!=int(frame.blocks.sum())):
         raise ValueError(f"Partition identity or counts mismatch: {root}")
@@ -253,6 +255,8 @@ def paper_outputs(summary, weekly, tables, figures):
 def report(run, output, cohort=None, archive=False):
     """Aggregate the entire configured grid; no training or planner is invoked."""
     if archive:
+        if output.resolve()==run.resolve() or run.resolve() in output.resolve().parents:
+            raise ValueError("Report output must be outside the input archive")
         args = parse_args([])
         args.out = run
     else:
@@ -262,6 +266,7 @@ def report(run, output, cohort=None, archive=False):
         args=SimpleNamespace(**contract,out=run)
     frames=[]
     histories=[]
+    booked_cases_path=None
     for scenario in args.scenarios:
         for method,lam,mu in configurations(args):
             pid=policy_id(method,lam,mu)
@@ -273,6 +278,8 @@ def report(run, output, cohort=None, archive=False):
                 root=result_root(args,scenario,method,lam,mu)
                 train_root=run/"policies"/scenario_id(*scenario)/pid
             frames.append(read_partition(root,scenario,method,lam,mu,archive))
+            if method=="BOOKED" and booked_cases_path is None:
+                booked_cases_path=root/"cases.csv.gz"
             if method=="DA":
                 history=json.loads((train_root/"training.json").read_text())
                 for row in history["history"]+[dict(history["final"],outer=len(history["history"])+1)]:
@@ -297,8 +304,12 @@ def report(run, output, cohort=None, archive=False):
     if cohort is not None:
         cases=pd.read_csv(cohort)
         expected=components.drop_duplicates("component")
-        if len(cases.loc[cases.split.eq("test")])!=int(expected.cases.sum()):
-            raise ValueError("Retained cohort does not match evaluation case count")
+        retained=cases.loc[cases.split.eq("test"),["case_id","booked","actual"]].set_index("case_id").sort_index()
+        booked=pd.read_csv(booked_cases_path,usecols=["case_id","booked","actual"]).set_index("case_id").sort_index()
+        if (len(retained)!=int(expected.cases.sum()) or not retained.index.is_unique
+                or not booked.index.is_unique or not retained.index.equals(booked.index)
+                or not np.allclose(retained[["booked","actual"]],booked[["booked","actual"]],rtol=0,atol=1e-8)):
+            raise ValueError("Retained cohort does not match the evaluated cases")
         descriptive_statistics(cases,tables,figures)
     return summary
 
