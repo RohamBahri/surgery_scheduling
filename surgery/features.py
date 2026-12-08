@@ -2,7 +2,7 @@
 
 Features use only bookings, eligibility, rostered capacity and historical
 training-derived spread scores. No provisional plan, actual duration,
-tie-breaking seed or future outcome enters feature construction.
+or future outcome enters feature construction.
 """
 from __future__ import annotations
 import numpy as np
@@ -17,37 +17,33 @@ STRUCTURAL_NAMES=(
 )
 
 
-def structural_features(items, booked, history, *, capacity=480.,
-                        turnover=None, pressure_scale=120.):
+def structural_features(items, booked, history, *, capacity=480., pressure_scale=120.):
     """Six predeclared plan-free scheduling-context features.
 
     A set E of eligible slots must accommodate all cases whose eligibility
     sets lie inside E. Thus the necessary load lower bound for E is
-       sum(booked[M(E)]) + turnover*max(|M(E)|-|E|,0).
+       sum(booked[M(E)]).
     This does NOT assign cases to rooms. Overall and surgeon pressure use
-    the same conservative booked-workload-and-turnover bound.
+    the same booked-workload bound.
     The asinh transform avoids
     hard clipping while remaining finite and monotone.
     """
-    if turnover is None:
-        from surgery.schedule import TURNOVER
-        turnover=float(TURNOVER)
     b=np.asarray(booked,float)
     h=np.asarray(history,float)
     if (b.ndim!=1 or not np.isfinite(b).all() or np.any(b<=0) or
             h.ndim!=2 or h.shape[0]!=len(b) or h.shape[1]<2 or
             not np.isfinite(h[:,:2]).all()):
         raise ValueError("Invalid booked durations or historical spread array")
-    if not (capacity>0 and turnover>=0 and pressure_scale>0):
+    if not (capacity>0 and pressure_scale>0):
         raise ValueError("Invalid room-load normalization")
     out=np.empty((len(b),len(STRUCTURAL_NAMES)),float)
     seen=np.zeros(len(b),bool)
 
-    def pressure(load,n_cases,n_slots):
+    def pressure(load,n_slots):
         if n_slots<=0:
             raise ValueError("No eligible scheduling slots")
         return float(np.arcsinh(
-            (load+turnover*max(0,n_cases-n_slots)-capacity*n_slots)/
+            (load-capacity*n_slots)/
             (pressure_scale*n_slots)))
 
     for key,c,rows in items:
@@ -68,18 +64,15 @@ def structural_features(items, booked, history, *, capacity=480.,
         if np.any(surgeon<0) or np.any(surgeon>=n_s):
             raise ValueError("Invalid surgeon indices")
         totals=np.bincount(surgeon,weights=local,minlength=n_s)
-        counts=np.bincount(surgeon,minlength=n_s)
-        component_p=pressure(float(local.sum()),c.n,c.k)
+        component_p=pressure(float(local.sum()),c.k)
         # Eligibility is shared by all cases of the same surgeon.
         # Cache one bottleneck calculation per distinct eligible set.
         bottleneck={}
         for e in set(eligible):
             forced=np.array([bool(q.issubset(e)) for q in eligible],bool)
-            nforced=int(counts[forced].sum())
             forcedload=float(totals[forced].sum())
-            bottleneck[e]=pressure(forcedload,nforced,len(e))
-        own=np.array([pressure(float(totals[s]),int(counts[s]),
-                               len(eligible[s])) for s in range(n_s)])
+            bottleneck[e]=pressure(forcedload,len(e))
+        own=np.array([pressure(float(totals[s]),len(eligible[s])) for s in range(n_s)])
         eligibility_pressure=np.array(
             [bottleneck[eligible[s]] for s in surgeon],float)
         own_pressure=own[surgeon]

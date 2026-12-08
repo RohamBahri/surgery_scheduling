@@ -10,25 +10,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from .schedule import (
-    CAPACITY, TURNOVER, OVERTIME, _cost, _assignment,
+    CAPACITY, OVERTIME, _cost, _assignment,
     _feasible_duration, _check_reconstruction,
     evaluate,
 )
 
 
 def mandatory_slots(week):
-    """Exactly forced-open physical room-days implied by surgeon-day retention."""
-    from .schedule import RELAX_REQUIRED_DAYS
-    # A surgeon with exactly one eligible slot necessarily uses that slot
-    # even when historical weekday-retention constraints are relaxed.
+    """Slots that must receive a case because its surgeon has no alternative."""
     forced={int(arcs[0]) for s,arcs in enumerate(week.allowed)
             if len(arcs)==1 and np.any(week.surgeon==s)}
-    if not RELAX_REQUIRED_DAYS:
-        for s, days in enumerate(week.required_days):
-            for day in days:
-                eligible=[j for j in week.allowed[s] if week.slots[j][0]==day]
-                if len(eligible)==1:
-                    forced.add(eligible[0])
     return frozenset(forced)
 
 
@@ -47,7 +38,7 @@ def _model(week, seconds, threads):
 def conservation_certificate(week, duration):
     """Sufficient certificate: all slots forced open, original attains convex LB.
 
-    With all K slots forced open, W=sum_i d_i+turnover*(n-K);
+    With all K slots forced open, W=sum_i d_i;
     sum_j max(CAPACITY-L_j,0)+OVERTIME*max(L_j-CAPACITY,0)
     >= max(K*CAPACITY-W,0)+OVERTIME*max(W-K*CAPACITY,0).
     A feasible original assignment matching the bound is globally optimal.
@@ -56,7 +47,7 @@ def conservation_certificate(week, duration):
     if len(mandatory_slots(week)) != week.k:
         return None
     d = _feasible_duration(week, duration)
-    total = float(d.sum()) + TURNOVER*(week.n-week.k)
+    total = float(d.sum())
     excess = total - CAPACITY * week.k
     lb = max(-excess, 0.) + OVERTIME * max(excess, 0.)
     original = float(evaluate(week, week.original, d)['cost'])

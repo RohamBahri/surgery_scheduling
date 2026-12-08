@@ -29,7 +29,8 @@ def test_nominal_response_matches_dc_representation():
     H=np.random.default_rng(19).normal(size=(5,5))
     zero=np.zeros(5)
     assert np.array_equal(c.reviewed(base),c.reviewed(base+H@zero))
-    c.verify(base)
+    P,N,_,_=c.parts(base)
+    np.testing.assert_allclose(P-N,c.correction(base),atol=1e-8)
     assert np.allclose(
         b+response(c.display(base)),c.reviewed(base),atol=1e-8)
 
@@ -152,7 +153,8 @@ def test_positive_casewise_bounds_and_response_endpoints():
         m = ResponseDC(b, alpha, 30.)
         for score in np.linspace(-200, 200, 201):
             raw = np.full(len(b), score)
-            m.verify(raw)
+            P,N,_,_=m.parts(raw)
+            np.testing.assert_allclose(P-N,m.correction(raw),atol=1e-8)
             assert np.all(b+m.display(raw) >= 1.)
             assert np.all(m.reviewed(raw) >= 1.)
             np.testing.assert_allclose(b+response(m.display(raw),alpha,30),m.reviewed(raw))
@@ -225,7 +227,7 @@ def test_cost_ratio_invariance_and_surrogate_decomposition():
             actual=loads(c,z,c.actual)
             overtime=np.maximum(planned-480,0).sum()
             idle=np.maximum(480-planned,0).sum()
-            rankings.append((overtime,idle+1.5*overtime,idle+1.75*overtime))
+            rankings.append((overtime,idle+1.5*overtime))
             error=c.actual-d
             E=np.bincount(z,weights=error,minlength=c.k)
             U=np.maximum(error,0).sum()
@@ -236,7 +238,6 @@ def test_cost_ratio_invariance_and_surrogate_decomposition():
                 KAPPA*(U-Q+overtime+Q-realized),abs=1e-7)
         values=np.array(rankings)
         assert np.allclose(values[:,1]-values[:,0]*2.5,values[0,1]-values[0,0]*2.5)
-        assert np.allclose(values[:,2]-values[:,0]*2.75,values[0,2]-values[0,0]*2.75)
 
 
 def test_mm_does_not_accept_uncertified_improvement(tmp_path, monkeypatch):

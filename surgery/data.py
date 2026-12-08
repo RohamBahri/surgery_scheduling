@@ -2,7 +2,6 @@
 import numpy as np
 import pandas as pd
 
-GROUPS = ('TGH', 'TWH-main', 'TWH-day')
 ROOMS = {
     'TGH': tuple(f'OR{i}' for i in (*range(1, 18), 19, 21)),
     'TWH-main': tuple(f'OR{i}' for i in (*range(101, 112), 114, 115)),

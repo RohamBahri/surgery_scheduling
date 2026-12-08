@@ -7,8 +7,7 @@ from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from multiprocessing import get_context
 import numpy as np
-from surgery import schedule
-from surgery.schedule import evaluate, loads
+from surgery.schedule import CAPACITY, evaluate
 from surgery.costs import C_OVER, C_UNDER
 from surgery.solver import invariant
 
@@ -40,30 +39,23 @@ def _plan_job(job):
         bound=max(0.,min(float(bound),float(cost)))
     else:
         bound=0. # Valid, possibly weak dual lower bound; cost is nonnegative.
-    room_loads=loads(c,assignment,d)
     return key,dict(assignment=assignment,cost=float(cost),
                     bound=float(bound),complete=bool(result.complete),
                     status=str(result.status), seconds=float(result.seconds),
                     primary_status=str(result.primary_status),
-                    primary_configuration=result.primary_configuration,
-                    max_predicted_load=float(room_loads.max()),
-                    squared_loads=float(room_loads@room_loads),
-                    empty_roster_rooms=int(np.sum(room_loads==0.)))
+                    primary_configuration=result.primary_configuration)
 
 
 class PlannerCache:
     """One source-of-truth weekly planner, with feasible timeout handling."""
 
     def __init__(self,root,cores,seconds, executor=None):
-        self.root=Path(root)/"plans_primary"
+        self.root=Path(root)/"plans"
         self.cores=max(1,int(cores))
         self.seconds=float(seconds)
-        self.tie, self.executor = "T0", executor
+        self.executor = executor
 
-    def solve(self,items,durations,tag):
-        return self._solve(items, durations, tag)
-
-    def _solve(self, items, durations, tag):
+    def solve(self, items, durations, tag):
         dest=self.root
         worker = _plan_job
         print(f"Planning {tag}", flush=True)
@@ -72,9 +64,8 @@ class PlannerCache:
         for key,c,rows in items:
             d=np.asarray(durations[rows],float)
             structure = repr((str(key), c.slots, c.case_ids.tolist(),
-                c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
-                self.seconds, "paper_v2_primary", C_OVER, C_UNDER,
-                schedule.TURNOVER, schedule.RELAX_REQUIRED_DAYS))
+                c.surgeon.tolist(), c.original.tolist(), c.allowed,
+                self.seconds, CAPACITY, C_OVER, C_UNDER))
             signature = sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
             path = dest / (signature + ".json")
 

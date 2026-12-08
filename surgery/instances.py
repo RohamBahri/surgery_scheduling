@@ -24,7 +24,7 @@ class Week:
     surgeon: np.ndarray          # local surgeon index for each case
     original: np.ndarray         # original physical room-day index for each case
     allowed: tuple               # allowed slot indices, one tuple per surgeon
-    required_days: tuple         # observed operating weekdays (metadata when relaxed)
+    required_days: tuple         # observed operating weekdays (metadata)
     booked: np.ndarray
     actual: np.ndarray
     added_days: tuple            # (surgeon id, weekday, room, evidence), if any
@@ -54,8 +54,7 @@ class Week:
         for s, days in enumerate(self.required_days):
             if not days or any(not any(self.slots[j][0] == d for j in self.allowed[s]) for d in days):
                 raise ValueError("Observed surgeon-day is not represented by eligible slots")
-            # These are historic metadata; whether retention is required
-            # is a scheduling-model setting, not an intrinsic Week property.
+            # Observed days supply eligibility evidence, not occupancy constraints.
         return self
 
     def components(self):

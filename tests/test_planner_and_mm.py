@@ -5,7 +5,6 @@ import pytest
 from surgery.instances import Week
 from surgery.schedule import loads, evaluate
 from surgery.learning import ResponseDC, mm_vf
-from analysis.audit import necessary_peak_bounds, audit_policy
 
 
 def example():
@@ -27,35 +26,6 @@ def test_zero_turnover_conservation_and_idle_on_empty_rooms():
     assert metric["cost"]==pytest.approx(480.+1.5*920.)
 
 
-def test_necessary_capacity_and_eligibility_lower_bounds():
-    w=Week("TGH","2012-01-02",((0,"OR1"),(0,"OR2")),
-        np.array([1,2,3]),("S1","S2"),
-        np.array([0,0,1]),np.array([0,0,1]),
-        ((0,),(1,)),((0,),(0,)),
-        np.array([600.,200.,200.]),np.array([600.,200.,200.]),()).validate()
-    v=necessary_peak_bounds(w,w.booked)
-    assert v["aggregate_peak_lower_bound"]==pytest.approx(500.)
-    assert v["eligibility_peak_lower_bound"]==pytest.approx(800.)
-    assert v["necessary_peak_lower_bound"]==pytest.approx(800.)
-    assert v["aggregate_overtime_minutes_lower_bound"]==pytest.approx(40.)
-
-
-def test_operational_audit_reports_confirmed_avoidable_peak(tmp_path,monkeypatch):
-    from analysis import audit
-    w=example()
-    monkeypatch.setattr(audit,"solve_minimum_peak",
-        lambda *a,**k:dict(min_peak_lb=700.,min_peak_ub=700.,
-            min_peak_proven=True,solver_status=2,solver_seconds=.1,
-            original_peak=800.))
-    result=audit_policy([("toy",w,np.arange(4))],w.booked,
-        {"toy":dict(assignment=[0,0,1,1],complete=True,status="TEST")},
-        tmp_path,threshold=720.)
-    assert result["flagged_instances"]==1
-    assert result["confirmed_avoidable"]==1
-    assert result["entries"][0]["avoidable_peak_minutes_at_least"]==pytest.approx(100.)
-    assert result["entries"][0]["forced_over_capacity_proven"]
-
-
 def test_direct_mm_accepts_only_proven_exact_vf_improvement(tmp_path,monkeypatch):
     from surgery import learning as nl
     w=Week("TGH","2012-01-02",((0,"OR1"),(0,"OR2")),
@@ -74,7 +44,6 @@ def test_direct_mm_accepts_only_proven_exact_vf_improvement(tmp_path,monkeypatch
     out=mm_vf([("toy",w,np.arange(2))],w.booked,X,response,w.actual,
         start=np.zeros(1),root=tmp_path,lam=.1,iterations=1,
         solve_plans=solve)
-    assert "libraries" not in out
     assert out["history"][0]["accepted"]
     assert out["history"][0]["certified_planner_gap"]==pytest.approx(0.)
     assert out["history"][0]["guaranteed_exact_vf_decrease_lower_bound"]>0

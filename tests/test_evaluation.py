@@ -19,7 +19,7 @@ def test_evaluate_uncapped_AT_and_frozen_scenario(tmp_path,monkeypatch):
     displays["ACCURACY_TRAINED"]=np.array([60.,-60.])
     displays["HINDSIGHT"]=y-b
     components,blocks,cases=exp.evaluation_rows(ctx,SimpleNamespace(),(.8,30),
-        displays,displays,(.8,30),None)
+        displays,displays,None)
     at=[r for r in cases if r["method"]=="ACCURACY_TRAINED"]
     np.testing.assert_allclose([r["reviewed"] for r in at],[118.,82.])
     assert [r["regime"] for r in at]==["decay","decay"]

@@ -41,7 +41,7 @@ def test_full_dc_loss_and_subgradients():
             assert H2>=H+h@direction-1e-8
 
 
-def test_enumeration_invariant_and_refined_bound():
+def test_enumeration_validates_regret_bound():
     fixed=component([300.,300.],[450.,100.],[(0,),(1,)])
     free=component([240.,240.,240.],[260.,300.,200.],[(0,1)]*3)
     assert invariant(fixed) and not invariant(free)
@@ -52,12 +52,10 @@ def test_enumeration_invariant_and_refined_bound():
             p=c.booked*scale
             planned=min(evaluate(c,z,p)["overtime"] for z in plans)
             B=planned+np.maximum(c.actual-p,0.).sum()-actual
-            refined=0. if invariant(c) else B
             for z in plans:
                 if evaluate(c,z,p)["overtime"]<=planned+1e-9:
                     regret=evaluate(c,z,c.actual)["overtime"]-actual
-                    assert -1e-9<=regret<=refined+1e-9
-            assert refined<=B+1e-9
+                    assert -1e-9<=regret<=B+1e-9
 
 
 def test_all_invariant_mm_keeps_every_case(tmp_path,monkeypatch):

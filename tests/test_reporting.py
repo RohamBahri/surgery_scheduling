@@ -2,8 +2,7 @@
 import numpy as np
 import pandas as pd
 import pytest
-from analysis.report import descriptive_statistics, booking_error_table, summarize, ADDITIVE, check_coverage
-from analysis.comparisons import paired_analysis
+from analysis.paper import descriptive_statistics, booking_error_table, summarize, ADDITIVE, check_coverage, paired_weekly, paper_outputs
 from experiments.run import METHODS
 
 def test_descriptives_pool_training_and_evaluation(tmp_path):
@@ -39,20 +38,23 @@ def test_booking_error_thresholds():
 
 def test_paired_weekly_summaries(tmp_path):
     rows=[]
+    policies=("BOOKED","AT_l0.1","DA_l1_m0.125","PERFECT_ADVICE","HINDSIGHT")
     for week in ("2013-01-07","2013-01-14","2013-01-21"):
-        for method,overtime in zip(METHODS,(10.,9.,8.,6.,5.)):
+        for method,policy,overtime in zip(METHODS,policies,(10.,9.,8.,6.,5.)):
             row={key:0. for key in ADDITIVE}
-            row.update(scenario="a0.5_h30",alpha=.5,h=30,stress="nominal",
-                actual_alpha=.5,actual_h=30,component=week,method=method,
-                complete=True,cases=2,week=week,overtime=overtime,mae=2.)
+            row.update(scenario="a0.5_h30",alpha=.5,h=30,component=week,method=method,
+                policy=policy,lam=.1 if method=="ACCURACY_TRAINED" else 1. if method=="DA" else np.nan,
+                mu=.125 if method=="DA" else np.nan,group="TGH",
+                complete=True,cases=2,week=week,overtime=overtime,idle=overtime,cost=2.5*overtime,mae=2.)
             rows.append(row)
     components=pd.DataFrame(rows)
     check_coverage(components)
     weekly,summary=summarize(components)
-    assert summary.loc[summary.method=="DA-0","gap_closed_fraction"].iloc[0]==pytest.approx(.4)
-    paired_analysis(weekly,tmp_path,bootstrap=True)
-    intervals=pd.read_csv(tmp_path/"conditional_bootstrap.csv")
-    result=intervals[(intervals.contrast=="DA-0 minus BOOKED")&(intervals.block_length==1)]
-    assert result.low.iloc[0]==result.high.iloc[0]==-2.
+    assert summary.loc[summary.method=="DA","gap_closed_fraction"].iloc[0]==pytest.approx(.4)
+    differences,comparisons=paired_weekly(weekly)
+    assert comparisons.loc[comparisons.reference=="BOOKED","mean_cost_saving"].iloc[0]==pytest.approx(5.)
+    assert comparisons.loc[comparisons.reference=="ACCURACY_TRAINED","weeks_improved"].iloc[0]==3
+    paper_outputs(summary,weekly,tmp_path,tmp_path)
+    assert (tmp_path/"table1.csv").exists()
     with pytest.raises(ValueError,match="coverage"):
         check_coverage(components.iloc[:-1])

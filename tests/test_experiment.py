@@ -12,8 +12,9 @@ def test_default_scenarios_and_immutable_contract(tmp_path):
     assert (.3,15.) in args.scenarios and (.8,90.) in args.scenarios
     assert len(exp.METHODS)==5
     assert len(list(exp.configurations(args)))==10
-    assert args.ties==["T0"]
-    assert not hasattr(args,"accuracy_budget")
+    assert exp.inventory(args)["DA"]["total"]==40
+    assert exp.inventory(args)["AT"]["total"]==3
+    assert exp.inventory(args)["evaluation"]["total"]==100
     exp.prepare_output(args)
     exp.prepare_output(args)
     args.mus=[0.]
@@ -50,7 +51,7 @@ def test_extra_retry_reuses_contract_and_only_retries_failures(tmp_path, monkeyp
     context.write_bytes(b"toy")
     common = ["--context", str(context), "--out", str(tmp_path/"run")]
     exp.prepare_output(exp.parse_args(common))
-    args = exp.parse_args(common+["--stage", "stress", "--extra-retry-seconds", "3600"])
+    args = exp.parse_args(common+["--stage", "evaluate", "--extra-retry-seconds", "3600"])
     exp.prepare_output(args)
     calls = []
     class Cache:
@@ -68,10 +69,8 @@ def test_extra_retry_reuses_contract_and_only_retries_failures(tmp_path, monkeyp
     assert calls == [(300, ["a", "b"]), (900, ["b"]), (3600, ["b"])]
 
 
-def test_primary_cache_compatibility(tmp_path, monkeypatch):
-    """Existing paper_v2_primary checkpoints must survive code-only cleanup."""
-    import json
-    from surgery import schedule
+def test_primary_cache_reuses_same_problem(tmp_path, monkeypatch):
+    from surgery.schedule import CAPACITY
     from surgery.instances import Week
     from surgery.costs import C_OVER, C_UNDER
     from experiments import cache as plan_cache
@@ -83,11 +82,10 @@ def test_primary_cache_compatibility(tmp_path, monkeypatch):
     d = c.booked
     cache = plan_cache.PlannerCache(tmp_path, 1, 300)
     structure = repr((str(key), c.slots, c.case_ids.tolist(),
-        c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
-        300., "paper_v2_primary", C_OVER, C_UNDER,
-        schedule.TURNOVER, schedule.RELAX_REQUIRED_DAYS))
+        c.surgeon.tolist(), c.original.tolist(), c.allowed,
+        300., CAPACITY, C_OVER, C_UNDER))
     signature = plan_cache.sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
-    path = tmp_path / "plans_primary" / (signature + ".json")
+    path = tmp_path / "plans" / (signature + ".json")
     result = dict(assignment=[0], complete=True, status="OPTIMAL_PRIMARY",
                   cost=360., bound=360.)
     plan_cache.save(path, dict(signature=signature, result=result))
@@ -96,3 +94,16 @@ def test_primary_cache_compatibility(tmp_path, monkeypatch):
         raise AssertionError("Existing plan should be reused")
     monkeypatch.setattr(plan_cache, "_plan_job", forbidden)
     assert cache.solve([(key, c, np.array([0]))], d, "compatibility") == {key: result}
+
+
+def test_dry_run_and_refuse_unverified_artifacts(tmp_path):
+    context=tmp_path/"context.pkl"
+    context.write_bytes(b"toy")
+    out=tmp_path/"run"
+    args=exp.parse_args(["--context",str(context),"--out",str(out),"--dry-run"])
+    exp.execute(args)
+    assert not out.exists()
+    out.mkdir()
+    (out/"unverified.txt").write_text("not a run")
+    with pytest.raises(ValueError,match="without an experiment contract"):
+        exp.execute(args)

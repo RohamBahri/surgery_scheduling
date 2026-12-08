@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from . import schedule as _planner
 
 import numpy as np
 from scipy import sparse
@@ -12,7 +11,6 @@ from scipy.optimize import linprog
 
 from .costs import C_OVER, C_UNDER, KAPPA
 CAPACITY = 480.
-TURNOVER = _planner.TURNOVER  # Fixed by experiments.config.configure_model.
 
 
 def response(display, alpha=.8, h=30., rho=1.):
@@ -70,10 +68,6 @@ class ResponseDC:
     def reviewed(self, raw):
         return self.booked + self.correction(raw)
 
-    def verify(self, raw):
-        P, N, _, _ = self.parts(raw)
-        np.testing.assert_allclose(P - N, self.correction(raw), rtol=0, atol=1e-8)
-
 def room_matrix(items, plans, n_cases):
     """All roster blocks, INCLUDING UNUSED 480-minute blocks."""
     rr=[];cc=[];counts=[]
@@ -81,7 +75,7 @@ def room_matrix(items, plans, n_cases):
         z=np.asarray(plans[key],int)
         rows=np.asarray(rows,int)
         from surgery.schedule import loads
-        loads(c,z,c.booked) # inspect eligibility and required day retention
+        loads(c,z,c.booked) # validate eligibility
         if len(rows)!=c.n:
             raise AssertionError("Component rows incomplete")
         for j in range(c.k):
@@ -165,14 +159,12 @@ def planned_cost_fast(week, assignment, durations):
     """Vectorized primary cost for a previously validated assignment.
 
     No surgeon-day diagnostics or eligibility loops on each re-score:
-    loads() validates once when a schedule enters the library.
-    Unused staffed room-day idle and configured turnover are both included.
+    loads() validates the assignment before scoring.
+    Unused staffed room-day idle time is included.
     """
     z=np.asarray(assignment,dtype=int)
     d=np.asarray(durations,dtype=float)
-    counts=np.bincount(z,minlength=week.k)
-    room_load=(np.bincount(z,weights=d+TURNOVER,minlength=week.k)
-               -TURNOVER*(counts>0))
+    room_load=np.bincount(z,weights=d,minlength=week.k)
     return float((C_OVER*np.maximum(room_load-CAPACITY,0.)
                   +C_UNDER*np.maximum(CAPACITY-room_load,0.)).sum())
 
@@ -278,7 +270,7 @@ class ConvexEpigraphQP:
         self.model.dispose()
 
 
-def pdca(objective, start, *, radius=64., outer=25, prox=1e-3):
+def pdca(objective, start, *, radius=100., outer=25, prox=1e-3):
     """Proximal DCA with exact Gurobi epigraph QPs and verified descent."""
     x=np.asarray(start,float).copy()
     radius=float(radius)

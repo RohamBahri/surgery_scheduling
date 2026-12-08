@@ -40,7 +40,7 @@ def test_one_scenario_complete_training_and_reporting(tmp_path):
     fit,train,train_weeks=dataset("2012-01-02",5,10)
     held,test,test_weeks=dataset("2013-01-07",1,100)
     ctx=make_context(fit,held,train,test)
-    ctx["metadata"]=dict(schema="paper_v2",train_weeks=train_weeks,test_weeks=test_weeks)
+    ctx["metadata"]=dict(schema="uhn_context",train_weeks=train_weeks,test_weeks=test_weeks)
     checkpoint=tmp_path/"context.pkl"
     with checkpoint.open("wb") as stream:
         pickle.dump(ctx,stream)
@@ -49,17 +49,17 @@ def test_one_scenario_complete_training_and_reporting(tmp_path):
         "--scenarios","0.5:30","--cores","1","--plan-seconds","10",
         "--retry-seconds","10","--vf-outers","1",
         "--vf-pdca-steps","2",
-        "--at-lambdas","0.1","--da-lambdas","0.1","--mus","0.125","--ties","T0"])
-    args.da_methods = ["DA-0"]
+        "--at-lambdas","0.1","--da-lambdas","1","--mus","0.125"])
     experiment.execute(args)
-    assert len(list(run.glob("evaluation/nominal/*/*/*/*/complete.json")))==5
-    assert len(list(run.glob("evaluation/stress/*/*/*/*/complete.json")))==36
-    assert len(list(run.glob("policies/AT_*/policy.json")))==1
-    assert len(list(run.glob("policies/*/*/DA-*/policy.json")))==1
-    from analysis.report import report
-    output=run/"publication"
-    report(run,checkpoint,output)
-    assert (output/"main_results.csv").exists()
-    assert (output/"numbers.json").exists()
-    assert (output/"figures"/"disturbance_regret_a0.5_h30_T0.svg").exists()
-    assert len(pd.read_csv(output/"main_results.csv"))==5
+    assert len(list(run.glob("evaluation/*/*/complete.json")))==5
+    assert len(list(run.glob("policies/AT_*/policy.json")))==2
+    assert len(list(run.glob("policies/*/DA_*/policy.json")))==1
+    from analysis.paper import report
+    output=tmp_path/"paper"
+    cohort=tmp_path/"cohort.csv"
+    pd.concat([fit.assign(split="train",group="TGH"),held.assign(split="test",group="TGH")]).to_csv(cohort,index=False)
+    report(run,output,cohort)
+    assert (output/"tables"/"table1.csv").exists()
+    assert (output/"figures"/"figure1_booking_errors.svg").exists()
+    assert (output/"figures"/"figure2_cost_and_disturbance.svg").exists()
+    assert len(pd.read_csv(output/"tables"/"all_configurations.csv"))==5

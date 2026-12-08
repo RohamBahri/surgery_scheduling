@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from experiments.config import DEFAULT_CONTEXT
 from surgery.data import Encoder, build_cohort, split_weeks
 from surgery.instances import build_weeks, performed_events
 
@@ -59,7 +60,7 @@ def prepare(workbook: Path, output: Path, train_fraction=.75):
     training, train_components = assemble_components(cohort, events, "train")
     evaluation, test_components = assemble_components(cohort, events, "test")
     context = make_context(training, evaluation, train_components, test_components)
-    context["metadata"] = dict(schema="paper_v2", train_fraction=train_fraction,
+    context["metadata"] = dict(schema="uhn_context", train_fraction=train_fraction,
         train_weeks=[str(d.date()) for d in train_weeks],
         test_weeks=[str(d.date()) for d in test_weeks],
         split_date=str(test_weeks[0].date()),
@@ -87,7 +88,7 @@ def prepare(workbook: Path, output: Path, train_fraction=.75):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workbook", type=Path, required=True)
-    parser.add_argument("--out", type=Path, default=Path("artifacts/paper_v2_context/context.pkl"))
+    parser.add_argument("--out", type=Path, default=DEFAULT_CONTEXT)
     parser.add_argument("--train-fraction", type=float, default=.75)
     args = parser.parse_args()
     prepare(args.workbook, args.out, args.train_fraction)

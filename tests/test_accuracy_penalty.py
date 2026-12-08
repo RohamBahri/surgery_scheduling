@@ -50,19 +50,13 @@ def test_quadratic_solver_includes_displayed_accuracy_if_licensed():
     assert all(row["inner_certified"] for row in result["iterations"])
 
 
-def test_relaxed_retention_allows_empty_observed_day(monkeypatch):
+def test_eligible_assignment_may_leave_observed_day_empty():
     from surgery.instances import Week
     wk=Week("TGH","2012-01-02",((0,"OR1"),(2,"OR2")),
         np.array([10,11]),("S1",),np.array([0,0]),
         np.array([0,1]),((0,1),),((0,2),),
         np.array([100.,100.]),np.array([110.,110.]),()).validate()
-    with monkeypatch.context() as m:
-        m.setattr(weekly,"RELAX_REQUIRED_DAYS",True)
-        loads=weekly.loads(wk,[0,0],wk.booked)
-        assert loads.tolist()==pytest.approx([200.,0.])
-        assert weekly.evaluate(wk,[0,0],wk.booked)[
-            "emptied_historical_surgeon_days"]==1
-        assert scheduler.mandatory_slots(wk)==frozenset()
-        assert scheduler.conservation_certificate(wk,wk.booked) is None
-    with pytest.raises(ValueError,match="emptied"):
-        weekly.loads(wk,[0,0],wk.booked)
+    loads=weekly.loads(wk,[0,0],wk.booked)
+    assert loads.tolist()==pytest.approx([200.,0.])
+    assert scheduler.mandatory_slots(wk)==frozenset()
+    assert scheduler.conservation_certificate(wk,wk.booked) is None
