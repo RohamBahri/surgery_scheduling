@@ -1,7 +1,7 @@
-"""Resume the approved reduced paper_v3 study in the existing artifact tree.
+"""Run or resume the final paper_v3 study.
 
-The original contract and all excluded artifacts remain intact. Only the
-experiment matrix changes; solver settings and model context are inherited.
+An original experiment contract, if present, supplies the frozen solver settings.
+Existing artifact paths and contracts are preserved for reproducibility.
 """
 from __future__ import annotations
 
@@ -21,9 +21,11 @@ DA_METHODS = ["DA-0"]  # Keep the original ID to reuse trained policies.
 
 
 def reduced_args(cli):
-    """Validate the old contract before any checkpoint or cache can be reused."""
-    source_path = cli.out / "experiment_contract.json"
-    source = json.loads(source_path.read_text())
+    """Validate artifact provenance before resuming, or start in a clean directory."""
+    original = cli.out / "experiment_contract.json"
+    target = cli.out / CONTRACT
+    source_path = original if original.is_file() else target
+    source = json.loads(source_path.read_text()) if source_path.is_file() else None
     args = run.parse_args([])
     args.stage = cli.stage
     args.context = cli.context
@@ -31,13 +33,18 @@ def reduced_args(cli):
     args.cores = cli.cores
     args.extra_retry_seconds = cli.extra_retry_seconds
     runtime = {"stage", "context", "out", "cores", "extra_retry_seconds"}
-    for name in vars(args).keys() - runtime:
-        if name not in source:
-            raise ValueError(f"Original contract lacks {name}")
-        setattr(args, name, source[name])
-    args.scenarios = [tuple(s) for s in args.scenarios]
-    if run.build_contract(args) != source:
-        raise ValueError("Original contract does not match this code or context; refusing artifact reuse")
+    if source is not None:
+        for name in vars(args).keys() - runtime:
+            if name not in source:
+                raise ValueError(f"Saved contract lacks {name}")
+            setattr(args, name, source[name])
+        args.scenarios = [tuple(s) for s in args.scenarios]
+        if source_path == target:
+            args.da_methods = source.get("da_methods")
+        if run.build_contract(args) != source:
+            raise ValueError("Original contract does not match this code or context; refusing artifact reuse")
+    elif cli.out.exists() and any(cli.out.iterdir()):
+        raise ValueError("Nonempty output directory has no experiment contract; refusing artifact reuse")
     for name, selected in (("at_lambdas", AT_LAMBDAS), ("da_lambdas", DA_LAMBDAS),
                            ("mus", MUS), ("ties", TIES)):
         if not set(selected).issubset(getattr(args, name)):
@@ -52,8 +59,8 @@ def reduced_args(cli):
     limits = [args.retry_seconds] + args.extra_retry_seconds
     if any(not isfinite(v) for v in limits) or any(b <= a for a, b in zip(limits, limits[1:])):
         raise ValueError("Extra retry budgets must increase above the original retry budget")
-    target = cli.out / CONTRACT
-    if target.exists() and json.loads(target.read_text()) != run.build_contract(args):
+    expected = run.build_contract(args)
+    if target.exists() and json.loads(target.read_text()) != expected:
         raise ValueError("Reduced contract changed; refusing incompatible resume")
     return args
 

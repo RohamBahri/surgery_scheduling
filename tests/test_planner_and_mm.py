@@ -73,7 +73,7 @@ def test_direct_mm_accepts_only_proven_exact_vf_improvement(tmp_path,monkeypatch
             {"weights":np.array([20.]),"status":"FAKE","iterations":[]})
     out=mm_vf([("toy",w,np.arange(2))],w.booked,X,response,w.actual,
         start=np.zeros(1),root=tmp_path,lam=.1,iterations=1,
-        solve_plans=solve,backend="scipy")
+        solve_plans=solve)
     assert "libraries" not in out
     assert out["history"][0]["accepted"]
     assert out["history"][0]["certified_planner_gap"]==pytest.approx(0.)

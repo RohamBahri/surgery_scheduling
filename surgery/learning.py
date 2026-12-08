@@ -1,4 +1,4 @@
-"""Exact DC objectives for response-aware and decision-aware learning."""
+"""Behavioral response, accuracy-trained LAD, and decision-aware MM / pDCA."""
 
 from __future__ import annotations
 import json
@@ -12,7 +12,7 @@ from scipy.optimize import linprog
 
 from .costs import C_OVER, C_UNDER, KAPPA
 CAPACITY = 480.
-TURNOVER = _planner.TURNOVER  # Set consistently by policy_runner startup.
+TURNOVER = _planner.TURNOVER  # Fixed by experiments.config.configure_model.
 
 
 def response(display, alpha=.8, h=30., rho=1.):
@@ -74,7 +74,7 @@ class ResponseDC:
         P, N, _, _ = self.parts(raw)
         np.testing.assert_allclose(P - N, self.correction(raw), rtol=0, atol=1e-8)
 
-def room_matrix(items, plans, n_cases, active=None):
+def room_matrix(items, plans, n_cases):
     """All roster blocks, INCLUDING UNUSED 480-minute blocks."""
     rr=[];cc=[];counts=[]
     for key,c,rows in items:
@@ -89,66 +89,59 @@ def room_matrix(items, plans, n_cases, active=None):
             rr.extend([len(counts)]*len(ix))
             cc.extend(ix.tolist())
             counts.append(len(ix))
-    expected = set(range(n_cases)) if active is None else set(np.flatnonzero(active))
+    expected = set(range(n_cases))
     if len(cc) != len(expected) or set(cc) != expected:
-        raise AssertionError("Every active case must appear exactly once")
+        raise AssertionError("Every case must appear exactly once")
     S=sparse.csr_matrix((np.ones(len(cc)),(rr,cc)),
                         shape=(len(counts),n_cases))
     return S,np.asarray(counts,int)
 
 
 class DCObjective:
-    """Exact per-week DC losses: post-review MAE or normalized VF majorizer.
+    """Exact per-week DC decomposition of the normalized VF majorizer.
 
     VF drops the realized-duration-dependent constant from the normalized
     cost bound; its core loss is planned overtime plus underestimation.
     """
     def __init__(self, booked, X, base, response_map, *,
-                 mode, actual, weeks, rooms=None, lam=0.,
+                 actual, weeks, rooms, lam=0.,
                  penalize=None, accuracy_mu=0.):
         self.booked = np.asarray(booked, float)
         self.X = np.asarray(X, float)
         self.base = np.asarray(base, float)
         self.actual = np.asarray(actual, float)
-        self.map, self.mode, self.rooms = response_map, mode, rooms
+        self.map, self.rooms = response_map, rooms
         self.n, self.p = self.X.shape
         self.weeks = int(weeks)
         self.lam, self.accuracy_mu = float(lam), float(accuracy_mu)
         self.penalize = (np.r_[0., np.ones(self.p - 1)] if penalize is None
                          else np.asarray(penalize, float))
-        if mode not in ("POST", "VF") or self.weeks < 1 or min(lam, accuracy_mu) < 0:
+        if self.weeks < 1 or min(lam, accuracy_mu) < 0:
             raise ValueError("Invalid training objective")
         if any(a.shape != (self.n,) for a in (self.booked, self.base, self.actual)):
             raise ValueError("Case arrays must match design")
-        if mode == "VF" and (rooms is None or rooms.shape[1] != self.n):
+        if rooms is None or rooms.shape[1] != self.n:
             raise ValueError("VF requires fixed physical-room assignments")
-        self.active = (np.asarray(rooms.sum(axis=0)).ravel() if mode == "VF"
-                       else np.ones(self.n))
-        if not np.isin(self.active, [0., 1.]).all():
-            raise ValueError("Active cases must be assigned exactly once")
+        self.active = np.asarray(rooms.sum(axis=0)).ravel()
+        if not np.all(self.active == 1.):
+            raise ValueError("Every case must be assigned exactly once")
 
     def parts(self, w):
         P, N, Pp, Np = self.map.parts(self.base + self.X @ w)
         e = self.actual - self.booked
         A = np.maximum(e + N, P)
         a = np.where(P > e + N, 1., np.where(P < e + N, 0., .5))
-        H = (P + N).sum()
-        hraw = Pp + Np
-        if self.mode == "POST":
-            G = 2. * A.sum() - e.sum()
-            dp, dn = 2. * a * Pp, 2. * (1. - a) * Np
-        else:
-            S = self.rooms
-            offset = S @ self.booked - CAPACITY
-            sp, sn = S @ P, S @ N
-            O = np.maximum(offset + sp, sn)
-            o = np.where(offset + sp > sn, 1., np.where(offset + sp < sn, 0., .5))
-            active = self.active
-            H = ((P + N)*active).sum()
-            hraw = (Pp + Np)*active
-            G = active @ A + O.sum()
-            dp = (active*a + np.asarray(S.T @ o).ravel()) * Pp
-            dn = (active*(1. - a) + np.asarray(S.T @ (1. - o)).ravel()) * Np
+        S = self.rooms
+        offset = S @ self.booked - CAPACITY
+        sp, sn = S @ P, S @ N
+        O = np.maximum(offset + sp, sn)
+        o = np.where(offset + sp > sn, 1., np.where(offset + sp < sn, 0., .5))
+        active = self.active
+        H = ((P + N)*active).sum()
+        hraw = (Pp + Np)*active
+        G = active @ A + O.sum()
+        dp = (active*a + np.asarray(S.T @ o).ravel()) * Pp
+        dn = (active*(1. - a) + np.asarray(S.T @ (1. - o)).ravel()) * Np
         if self.accuracy_mu:
             alpha = self.map.alpha
             showP, showN = P / alpha, N / alpha
@@ -195,13 +188,11 @@ def _save(path,payload):
 
 
 class ConvexEpigraphQP:
-    """Reusable exact convex epigraph QP for POST and fixed VF."""
+    """Reusable exact convex epigraph QP for the fixed-schedule majorizer."""
 
     def __init__(self, objective, lower, upper):
         import gurobipy as gp
         from gurobipy import GRB
-        if objective.mode not in ("POST","VF"):
-            raise ValueError("Exact QP requires a supported DC mode")
         self.GRB=GRB
         self.objective=objective
         m=gp.Model("pdca_exact_epigraph")
@@ -245,7 +236,7 @@ class ConvexEpigraphQP:
             m.addConstr(B>=P/a,name="display_accuracy_plus")
             m.addConstr(B>=e+N/a,name="display_accuracy_minus")
         O_sum = 0.
-        if objective.mode=="VF" and objective.rooms.shape[0]:
+        if objective.rooms.shape[0]:
             S=objective.rooms
             offset = S @ objective.booked - CAPACITY
             sp, sn = S @ P, S @ N
@@ -257,10 +248,7 @@ class ConvexEpigraphQP:
         absw=m.addMVar(p,lb=0.,name="abs_coeff")
         m.addConstr(absw>=self.w)
         m.addConstr(absw>=-self.w)
-        if objective.mode == "POST":
-            self.base_G = (2. * A.sum() - float(e.sum())) / objective.weeks
-        else:
-            self.base_G = (objective.active @ A + O_sum) / objective.weeks
+        self.base_G = (objective.active @ A + O_sum) / objective.weeks
         self.base_G += objective.lam * (objective.penalize @ absw)
 
         if objective.accuracy_mu:
@@ -290,89 +278,7 @@ class ConvexEpigraphQP:
         self.model.dispose()
 
 
-def _solve_qp_cuts(objective, center, h_gradient, lower, upper, prox,
-                   *, max_cuts=60, tolerance=1e-5, backend="gurobi"):
-    """Solve convex pDCA master using supporting cuts for G, not all case hinges.
-
-    A Gurobi QP solves each finite-cut master globally. The remaining
-    G(candidate)-master_epigraph gap bounds optimization error of the
-    convex majorizer. 'scipy' is for smoke tests, not solver certification.
-    """
-    center = np.asarray(center, float)
-    cuts = []
-    point = center.copy()
-    G0, _, grad0, _ = objective.parts(point)
-    cuts.append((point.copy(), G0, grad0.copy()))
-    certified = backend == "gurobi"
-    trace = []
-    if backend not in ("gurobi", "scipy"):
-        raise ValueError("Unknown bundle backend")
-    if backend == "gurobi":
-        try:
-            import gurobipy as gp
-            from gurobipy import GRB
-        except ImportError as exc:
-            raise RuntimeError("Production pDCA requires Gurobi; use --backend scipy for a non-certified smoke test") from exc
-        model = gp.Model("convex_dc_bundle")
-        model.Params.OutputFlag = 0
-        model.Params.MIPGap = 0
-        variables = model.addMVar(len(center), lb=lower, ub=upper, name="w")
-        epi = model.addVar(lb=-GRB.INFINITY, name="G_epi")
-        model.setObjective(epi - h_gradient @ variables +
-            prox / 2.0 * ((variables - center) @ (variables - center)), GRB.MINIMIZE)
-        def add_cut(v, g, grad):
-            model.addConstr(epi >= g + grad @ (variables - v))
-    else:
-        from scipy.optimize import minimize
-        def add_cut(v, g, grad):
-            return None
-    try:
-        for j in range(max_cuts):
-            v, g, grad = cuts[-1]
-            add_cut(v, g, grad)
-            if backend == "gurobi":
-                variables.Start = point
-                model.optimize()
-                if model.Status != GRB.OPTIMAL:
-                    return point, dict(status="MASTER_UNCERTIFIED", trace=trace, certified=False)
-                point = np.asarray(variables.X, float)
-                supporting = float(epi.X)
-            else:
-                start = np.r_[point, max(g0 + np.dot(gi, point-vi) for vi,g0,gi in cuts)]
-                def fun(x):
-                    w, t = x[:-1], x[-1]
-                    return t - h_gradient @ w + prox / 2 * np.square(w-center).sum()
-                def jac(x):
-                    return np.r_[-h_gradient + prox * (x[:-1]-center), 1.]
-                constraints = [{"type":"ineq",
-                    "fun":lambda x,vi=vi,g0=g0,gi=gi: x[-1]-g0-gi@(x[:-1]-vi),
-                    "jac":lambda x,vi=vi,g0=g0,gi=gi: np.r_[-gi,1.]}
-                    for vi,g0,gi in cuts]
-                ans = minimize(fun, start, jac=jac, bounds=list(zip(lower,upper))+[(None,None)],
-                               constraints=constraints, method="SLSQP",
-                               options={"maxiter":300,"ftol":1e-10})
-                if not ans.success or not np.isfinite(ans.fun):
-                    return point, dict(status="SCIPY_MASTER_FAILED", message=ans.message,
-                                       trace=trace, certified=False)
-                point = np.asarray(ans.x[:-1], float)
-                supporting = float(ans.x[-1])
-            G, _, grad, _ = objective.parts(point)
-            gap = max(0., G - supporting)
-            trace.append(dict(iteration=j+1, gap=float(gap)))
-            if gap <= tolerance * max(1., abs(G)):
-                return point, dict(status="INNER_CONVERGED", trace=trace,
-                                   certified=certified, gap=float(gap))
-            cuts.append((point.copy(), G, grad.copy()))
-        return point, dict(status="INNER_CUT_CAP", trace=trace, certified=False,
-                           gap=trace[-1]["gap"])
-    finally:
-        if backend == "gurobi":
-            model.dispose()
-
-
-def pdca(objective, start, *, radius=64., outer=25, prox=1e-3,
-         max_cuts=60, tolerance=1e-5, backend="gurobi",
-         progress_label=None, progress_path=None):
+def pdca(objective, start, *, radius=64., outer=25, prox=1e-3):
     """Proximal DCA with exact Gurobi epigraph QPs and verified descent."""
     x=np.asarray(start,float).copy()
     radius=float(radius)
@@ -385,24 +291,12 @@ def pdca(objective, start, *, radius=64., outer=25, prox=1e-3,
     history=[]
     started=time.perf_counter()
     reason="ITERATION_CAP"
-    if progress_label:
-        print(f"{progress_label} pDCA: setting up optimizer "
-              f"(maximum {outer} steps)",flush=True)
-    solver=(ConvexEpigraphQP(objective,lower,upper)
-            if objective.mode in ("POST","VF") and backend=="gurobi" else None)
-    if progress_label:
-        print(f"{progress_label} pDCA: optimizer ready after "
-              f"{time.perf_counter()-started:.1f}s",flush=True)
+    solver = ConvexEpigraphQP(objective,lower,upper)
     try:
         for k in range(outer):
             g,h,_,hg=objective.parts(x)
             old=g-h
-            if solver is not None:
-                trial,inner=solver.solve(x,hg,prox)
-            else:
-                trial,inner=_solve_qp_cuts(
-                    objective,x,hg,lower,upper,prox,
-                    max_cuts=max_cuts,tolerance=tolerance,backend=backend)
+            trial,inner=solver.solve(x,hg,prox)
             value=objective.value(trial)
             improved=bool(np.isfinite(value)
                      and value<old-1e-8*max(1.,abs(old)))
@@ -417,18 +311,6 @@ def pdca(objective, start, *, radius=64., outer=25, prox=1e-3,
                 cuts=len(inner["trace"])))
             row=history[-1]
             row["elapsed_seconds"]=round(time.perf_counter()-started,3)
-            if progress_label:
-                print(f"{progress_label} pDCA {k+1}/{outer}: "
-                      f"objective {old:.6f} -> {value:.6f}; "
-                      f"{'accepted' if improved else 'not accepted'}; "
-                      f"{inner['status']}; "
-                      f"elapsed {row['elapsed_seconds']:.1f}s",flush=True)
-            if progress_path is not None:
-                path=Path(progress_path)
-                path.parent.mkdir(parents=True,exist_ok=True)
-                with path.open("a") as stream:
-                    stream.write(json.dumps(dict(**row,
-                        weights=(trial if improved else x).tolist()))+"\n")
             if not improved:
                 reason="NO_VERIFIED_DESCENT"
                 break
@@ -438,20 +320,17 @@ def pdca(objective, start, *, radius=64., outer=25, prox=1e-3,
                 reason="RELATIVE_IMPROVEMENT"
                 break
     finally:
-        if solver is not None:
-            solver.close()
+        solver.close()
     return dict(weights=x.tolist(),objective=objective.value(x),
-                status=reason,iterations=history,backend=backend)
+                status=reason,iterations=history,backend="gurobi")
 
 
 
 def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
-          iterations=30, radius=100., pdca_steps=50, max_cuts=80,
-          backend="gurobi", solve_plans, accuracy_mu=0., exclude_invariant=False):
+          iterations=30, radius=100., pdca_steps=50, solve_plans, accuracy_mu=0.):
     """Direct MM: accept only improvements exceeding the normalized planner gap."""
     weeks = len({str(c.monday) for _, c, _ in items})
-    from .solver import invariant
-    active_items = [item for item in items if not exclude_invariant or not invariant(item[1])]
+    active_items = items
     active = np.zeros(len(booked), dtype=bool)
     for _, _, rows in active_items:
         active[rows] = True
@@ -486,13 +365,12 @@ def mm_vf(items, booked, X, response_map, actual, *, start, root, lam,
             selected[key] = z
             certified += int(candidate.get("complete",False))
         gap /= KAPPA * weeks
-        S, _ = room_matrix(active_items, selected, len(booked), active)
+        S, _ = room_matrix(active_items, selected, len(booked))
         objective = DCObjective(booked, X, np.zeros_like(booked), response_map,
-                                mode="VF", actual=actual, weeks=weeks, rooms=S,
+                                actual=actual, weeks=weeks, rooms=S,
                                 lam=lam, accuracy_mu=accuracy_mu)
         before = objective.value(theta)
-        fitted = pdca(objective, theta, radius=radius, outer=pdca_steps,
-                      max_cuts=max_cuts, tolerance=1e-7, backend=backend)
+        fitted = pdca(objective, theta, radius=radius, outer=pdca_steps)
         trial = np.asarray(fitted["weights"], float)
         after = objective.value(trial)
         decrease = before - after

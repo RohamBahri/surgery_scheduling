@@ -22,31 +22,7 @@ def test_three_regime_response_not_inverse_clip():
     assert np.sign(response(-60.))==-1.
 
 
-@pytest.mark.parametrize("backend",["scipy","gurobi"])
-def test_case_pdca_exact_objective_descent(backend):
-    if backend=="gurobi":
-        gp=pytest.importorskip("gurobipy")
-        try:
-            model=gp.Model();model.Params.OutputFlag=0
-            x=model.addVar(lb=0,ub=1)
-            model.setObjective(x*x);model.optimize();model.dispose()
-        except gp.GurobiError:
-            pytest.skip("No Gurobi license")
-    b=np.array([120.,100.,40.,15.])
-    a=np.array([107.,111.,45.,12.])
-    X=np.array([[1.,0.],[1.,1.],[1.,-1.],[1.,2.]])
-    m=ResponseDC(b,.8,30.)
-    obj=DCObjective(b,X,np.zeros(len(b)),m,mode="POST",
-                    actual=a,weeks=1,lam=.001,
-                    penalize=np.array([0.,1.]))
-    start=np.zeros(2)
-    out=pdca(obj,start,radius=50.,outer=4,max_cuts=35,backend=backend)
-    assert obj.value(out["weights"]) <= obj.value(start)+1e-7
-    assert all(not row["accepted"] or row["after"] < row["before"]
-               for row in out["iterations"])
-
-
-def test_case_is_exactly_vf_at_zero_increment_for_all_cases():
+def test_nominal_response_matches_dc_representation():
     b=np.array([1.,2.,15.,50.,120.])
     c=ResponseDC(b,.8,30.)
     base=np.array([-180.,-40.,35.,85.,30.])
@@ -58,7 +34,7 @@ def test_case_is_exactly_vf_at_zero_increment_for_all_cases():
         b+response(c.display(base)),c.reviewed(base),atol=1e-8)
 
 
-def test_exact_case_qp_matches_convex_majorizer_when_licensed():
+def test_exact_qp_matches_convex_majorizer_when_licensed():
     """Reconstruct the actual pDCA QP objective, including all floor hinges."""
     gp=pytest.importorskip("gurobipy")
     try:
@@ -79,7 +55,8 @@ def test_exact_case_qp_matches_convex_majorizer_when_licensed():
     actual=b+rng.uniform(-30.,30.,n)
     actual=np.maximum(1.,actual)
     response_map=ResponseDC(b,.8,30.)
-    obj=DCObjective(b,X,base,response_map,mode="POST",
+    rooms = sparse.csr_matrix((np.ones(n), (np.arange(n)//3, np.arange(n))), shape=((n+2)//3,n))
+    obj=DCObjective(b,X,base,response_map,rooms=rooms,
                     actual=actual,weeks=4,lam=.02,
                     penalize=np.r_[0.,np.ones(p-1)])
     center=np.array([2.,-3.,4.,1.,-2.])
@@ -97,64 +74,32 @@ def test_exact_case_qp_matches_convex_majorizer_when_licensed():
         solver.close()
 
 
-def test_vf_cut_cap_does_not_stop_accepted_progress(monkeypatch):
-    """A hit cut budget is not a spurious pDCA stopping condition."""
+def test_pdca_checks_descent_and_rejects_nonimprovement(monkeypatch):
+    """A feasible inner step is accepted only when it decreases the DC objective."""
     from surgery import learning as nl
     class QuadraticObjective:
-        mode="VF"
         def parts(self,w):
             return float(w@w),0.,2.*w,np.zeros_like(w)
         def value(self,w):
             return float(w@w)
     calls=[]
-    def capped(obj,center,*args,**kwargs):
-        calls.append(len(calls))
-        return center*.5,dict(
-            status="INNER_CUT_CAP",trace=[dict(gap=1.)],
-            certified=False,gap=1.)
-    monkeypatch.setattr(nl,"_solve_qp_cuts",capped)
-    ans=nl.pdca(QuadraticObjective(),np.array([1.,2.]),
-                radius=10.,outer=3,backend="scipy")
+    closed=[]
+    class ToyQP:
+        def __init__(self, objective, lower, upper):
+            pass
+        def solve(self, center, gradient, prox):
+            calls.append(center.copy())
+            trial = center * (.5 if len(calls) < 3 else 2.)
+            return trial, dict(status="EXACT_QP_FEASIBLE",trace=[],certified=False)
+        def close(self):
+            closed.append(True)
+    monkeypatch.setattr(nl,"ConvexEpigraphQP",ToyQP)
+    ans=nl.pdca(QuadraticObjective(),np.array([1.,2.]),radius=10.,outer=4)
     assert len(calls)==3
-    assert len(ans["iterations"])==3
-    assert all(row["accepted"] for row in ans["iterations"])
-    assert ans["objective"]<1.
-
-
-def test_case_exact_qp_improves_with_70_shared_features():
-    """Regression for high-dimensional CASE failing at the first bundle cut cap."""
-    gp=pytest.importorskip("gurobipy")
-    try:
-        probe=gp.Model()
-        probe.Params.OutputFlag=0
-        z=probe.addVar(lb=0.,ub=1.)
-        probe.setObjective(z*z)
-        probe.optimize()
-        probe.dispose()
-    except gp.GurobiError as exc:
-        pytest.skip(str(exc))
-    rng=np.random.default_rng(2061)
-    n,p=120,70
-    X=rng.normal(size=(n,p))
-    X[:,0]=1.
-    booked=np.full(n,150.)
-    actual=booked+np.where(X[:,1]+.7*X[:,2]>0.,18.,-15.)
-    response_map=ResponseDC(booked,.8,30.)
-    obj=DCObjective(booked,X,np.zeros(n),response_map,mode="POST",
-                    actual=actual,weeks=12,lam=.002,
-                    penalize=np.r_[0.,np.ones(p-1)])
-    start=np.zeros(p)
-    try:
-        result=pdca(obj,start,radius=40.,outer=4,backend="gurobi")
-    except gp.GurobiError as exc:
-        if "size-limited license" in str(exc).lower():
-            pytest.skip("70-feature regression requires full Gurobi license")
-        raise
-    assert result["iterations"]
-    assert all(r["inner_status"].startswith("EXACT_QP_")
-               for r in result["iterations"])
-    assert result["objective"]<obj.value(start)-1e-3
-    assert any(r["accepted"] for r in result["iterations"])
+    assert [row["accepted"] for row in ans["iterations"]]==[True,True,False]
+    np.testing.assert_allclose(ans["weights"],[.25,.5])
+    assert ans["status"]=="NO_VERIFIED_DESCENT"
+    assert closed==[True]
 
 
 def test_vf_exact_epigraph_qp_matches_dc_on_joint_features():
@@ -172,7 +117,7 @@ def test_vf_exact_epigraph_qp_matches_dc_on_joint_features():
                        np.array([.2,-1.,1.])])
     m=ResponseDC(week.booked,.8,30.)
     rooms,_=room_matrix(items,{"toy":[0,1,1]},week.n)
-    obj=DCObjective(week.booked,X,np.zeros(week.n),m,mode="VF",
+    obj=DCObjective(week.booked,X,np.zeros(week.n),m,
                     actual=week.actual,weeks=1,rooms=rooms,
                     lam=.01,penalize=np.array([0.,1.,1.]))
     center=np.array([2.,-1.,1.])
@@ -201,24 +146,6 @@ def test_fast_planned_cost_matches_current_weekly_evaluate_exactly():
                 expected,rel=0,abs=1e-9)
 
 
-def test_pdca_progress_jsonl_persists_iteration_diagnostics(tmp_path,capsys):
-    b=np.array([120.,100.,40.,15.])
-    X=np.array([[1.,0.],[1.,1.],[1.,-1.],[1.,2.]])
-    m=ResponseDC(b,.8,30.)
-    obj=DCObjective(b,X,np.zeros(len(b)),m,mode="POST",
-                    actual=np.array([107.,111.,45.,12.]),
-                    weeks=1,lam=.001,penalize=np.array([0.,1.]))
-    file=tmp_path/"case_progress.jsonl"
-    ans=pdca(obj,np.zeros(2),radius=50.,outer=3,
-             max_cuts=35,backend="scipy",
-             progress_label="POST",progress_path=file)
-    import json
-    lines=[json.loads(row) for row in file.read_text().splitlines()]
-    assert len(lines)==len(ans["iterations"])
-    assert all("elapsed_seconds" in row and "weights" in row
-               and "inner_status" in row for row in lines)
-    assert "POST pDCA" in capsys.readouterr().out
-
 def test_positive_casewise_bounds_and_response_endpoints():
     b = np.array([1., 2., 8., 20., 40., 100.])
     for alpha in (.3, .5, .8, 1.):
@@ -237,28 +164,25 @@ def test_positive_casewise_bounds_and_response_endpoints():
     assert np.all(b+response(display,.8,30,2)>=1)
 
 
-@pytest.mark.parametrize("mode",["POST","VF"])
-def test_normalized_dc_and_accuracy_penalties_match_direct_loss(mode):
+def test_normalized_dc_and_accuracy_penalties_match_direct_loss():
     b = np.array([2.,40.,120.,100.,9.])
     y = np.array([3.,66.,105.,130.,12.])
     X = np.array([[1.,-1.],[1.,1.],[1.,0.],[1.,2.],[1.,-.5]])
     mapping = ResponseDC(b,.8,30.)
     S = sparse.csr_matrix([[1,1,0,0,0],[0,0,1,1,1],[0,0,0,0,0]])
-    objective = DCObjective(b,X,np.zeros(len(b)),mapping,mode=mode,
+    objective = DCObjective(b,X,np.zeros(len(b)),mapping,
         actual=y,weeks=3,rooms=S,lam=.003,accuracy_mu=.5)
     rng = np.random.default_rng(74)
     for w in rng.uniform(-100,100,(50,2)):
         d = mapping.reviewed(X@w)
         error = y-d
-        core = (np.abs(error).sum() if mode=="POST" else
-                np.maximum(error,0).sum()+np.maximum(S@d-480,0).sum())
+        core = np.maximum(error,0).sum()+np.maximum(S@d-480,0).sum()
         direct = core/3 + .003*abs(w[1]) + .5*np.abs(y-b-mapping.display(X@w)).sum()/3
         assert objective.value(w)==pytest.approx(direct,abs=1e-8)
-        if mode=="VF":
-            planned = C_OVER*np.maximum(S@d-480,0).sum()+C_UNDER*np.maximum(480-S@d,0).sum()
-            original = planned+C_OVER*np.maximum(error,0).sum()+C_UNDER*np.maximum(-error,0).sum()
-            constant = C_UNDER*(3*480-y.sum())
-            assert (original-constant)/KAPPA==pytest.approx(core,abs=1e-8)
+        planned = C_OVER*np.maximum(S@d-480,0).sum()+C_UNDER*np.maximum(480-S@d,0).sum()
+        original = planned+C_OVER*np.maximum(error,0).sum()+C_UNDER*np.maximum(-error,0).sum()
+        constant = C_UNDER*(3*480-y.sum())
+        assert (original-constant)/KAPPA==pytest.approx(core,abs=1e-8)
 
 
 def test_perfect_advice_respects_asymmetric_positive_interval():

@@ -1,84 +1,90 @@
-# UHN surgery planning: factorial retrospective experiment
+# Decision-aware operating-room scheduling
 
-One common cohort and feature representation. Booked, uncapped Accuracy-trained (AT), original Decision-aware (DA-0), refined Decision-aware (DA-1), Perfect advice and Hindsight. DA-1 removes the regret contribution of components whose feasible assignment is unique, but retains every case in displayed accuracy loss. No cross-validation or test-based configuration selection.
+Final retrospective UHN experiment. The active comparison is Booked, accuracy-trained
+(AT), and decision-aware (DA), with Perfect advice and Hindsight as nondeployable
+references. All policies use the same cohort, features and primary scheduling
+model. The nominal and behavioral-misspecification results are retained.
 
-## Run
+## Review order
 
-Use Python 3.12 and a full Gurobi license. Existing paper_v2 context pickles are compatible; the new run uses artifacts/paper_v3 and must not overwrite previous results.
+1. `surgery/data.py`: cohort construction and the historical feature encoder.
+2. `surgery/instances.py`: weekly staffed room-days, eligibility and independent components.
+3. `surgery/features.py`: six structural features and training-only scaling.
+4. `experiments/prepare.py`: assemble train/test context.
+5. `experiments/config.py` and `surgery/costs.py`: fixed experimental settings.
+6. `surgery/schedule.py` and `surgery/solver.py`: scheduling objective, MILP,
+   feasibility, primary optimality bounds, and analytic special cases.
+7. `surgery/learning.py`: behavioral response, capped displays, DC objective,
+   convex QP, proximal DCA, outer MM and the AT LAD fit.
+8. `experiments/cache.py`, `experiments/run.py`, and `experiments/reduced.py`:
+   workflow, saved policies, compatible cache, evaluation and resume contract.
+9. `experiments/stress.py`, `analysis/report.py`, and `analysis/comparisons.py`:
+   frozen-policy stress tests, reporting and paired weekly comparisons.
+   `analysis/audit.py` is an optional workload-feasibility diagnostic, not a
+   competing planner or part of the nominal experiment.
+
+## Reproduce or resume
+
+Use Python 3.12 and a Gurobi license sufficient for the training QPs.
+Keep the workbook, context, generated results and caches outside Git.
 
 ```bash
 python -m pip install -r requirements-lock.txt
 python -m pip install -e . --no-deps
 python -m pytest -q
-# Only if the existing context is unavailable:
+
+# Prepare only if the existing context is unavailable:
 # python -m experiments.prepare --workbook /path/to/UHNOperating_RoomScheduling2011-2013.xlsx
-python -m experiments.run --stage all --cores 15
+
+python -m experiments.reduced --dry-run
+python -m experiments.reduced --stage all --cores 15
 python -m analysis.report
 ```
 
-Stages: train, evaluate, stress, all. The same command resumes an interrupted run. Evaluation results are partitioned by scenario, response setting, planner and policy; completed partitions are skipped. Training checkpoints and cache files are reused. To run a development subset, specify a new --out directory and --scenarios, --ties, --at-lambdas, --da-lambdas, --mus. For longer retries of unresolved evaluation components, use --extra-retry-seconds 3600. The training MM budget and primary solver defaults are unchanged. --secondary-seconds defaults to 5 seconds; no secondary optimality proof is required. This is a best-effort wall-clock budget, including setup before the solve, not a hard operating-system deadline.
+The same command resumes a partial run. Use `--stage train`, `evaluate`, or
+`stress` for individual stages, `--extra-retry-seconds 3600` for additional
+primary evaluation retries, and `--main-only` on the reporting command to
+report nominal results before stress is complete. `--run` on reporting and
+`--out` on the runner select the artifact root (default artifacts/paper_v3);
+`--context` selects the prepared context. A clean output directory starts a
+new run; an existing run must have a matching contract. Do not run two writers
+against the same artifact tree.
 
-## Resume the reduced main experiment (November 30)
+## Frozen scientific design
 
-Stop the original process and its workers before starting this entrypoint.
-Do not delete artifacts/paper_v3 or recreate its context. Keep the original
-experiment_contract.json; the reduced entrypoint validates it and inherits
-its exact solver, training, and context settings. The original full-grid
-command above remains available for archival work, not for the reduced run.
+- 78 earlier training weeks (24,484 cases), 26 later evaluation weeks (8,796
+  cases), common 34-feature design, training-derived scaling.
+- Fixed room-day capacity 480 minutes, turnover zero, historical observed days
+  not required to remain occupied. Costs: idle 1, overtime 1.5.
+- Ten (alpha, h) scenarios: (0.3,15), (0.5,20), (0.5,30), (0.5,60),
+  (0.5,90), (0.8,20), (0.8,30), (0.8,45), (0.8,60), (0.8,90).
+  These are assumptions, not estimated responses.
+- AT: lambda = 0.1, 1, 5. DA: lambda = 0.1, 1 and mu = 0.125, 0.5;
+  initialize from matched-lambda AT coefficients. The paper's representative
+  configurations are AT lambda = 0.1 and DA lambda = 1, mu = 0.125.
+- Primary-optimal scheduling only, with no secondary objective. 40 DA fits,
+  3 shared AT fits, 100 nominal partitions and 171 stress partitions.
+- The design was reduced after examining earlier outcomes, so this is a
+  retrospective sensitivity study rather than independent validation selection.
 
-```bash
-python -m experiments.reduced --dry-run
-python -m experiments.reduced --stage all --cores 15
-python -m analysis.report --reduced
-```
+## Preserving the completed experiment
 
-The new entrypoint writes experiment_contract_reduced.json alongside the old
-contract, and uses the original policy IDs and cache paths. It reuses completed
-policy.json files, resumes existing selected MM checkpoints, and skips completed
-evaluation partitions. It never deletes excluded policies or modifies the old
-contract. Do not run the two entrypoints concurrently. The --dry-run option
-only reads the contracts and inventories existing files; it does not solve or
-write anything. Supply the same --out and --context paths as the original run
-if they differ from the defaults.
+The experiment-producing source is preserved at commit
+`64d759f3edefd49d76fd23ef53a366fd032c7b29` on
+`agent/reduced-paper-v3-20261130`. Earlier exploratory methods are available
+there and in Git history, not in the active workflow. No artifacts are deleted.
+The original experiment contract, if present, is checked before reuse; the
+final study uses `experiment_contract_reduced.json`. Old policy IDs
+(`DA-0`, `T0`), the historical contract field for the unused secondary
+budget, primary cache signatures and existing CSV diagnostic columns are
+retained solely for compatibility. `surgery/weekly_data.py` supports loading
+older pickled Week objects. The old `python -m experiments.run` command is an
+alias of the final runner, and `analysis.report --reduced` remains accepted.
 
-The approved main matrix keeps all ten original scenarios, T0 only,
-DA-0 only (called DA in the manuscript), DA lambda = 0.1, 1 and mu = 0.125, 0.5.
-AT lambda = 0.1, 1, 5. Booked, Perfect advice and Hindsight are retained.
-This is 40 DA fits, 3 shared AT fits, 100 nominal evaluation partitions and
-171 stress partitions using the original stress scenarios and frozen displays.
-The selection was made after inspecting earlier outcomes and is retrospective.
-Previously completed excluded configurations remain available as exploratory
-sensitivity evidence, but they do not enter the reduced tables or trajectories.
-
-Use --stage train, evaluate or stress to run individual stages, and
---extra-retry-seconds 3600 for additional evaluation retries if needed.
-The report command with --reduced --main-only generates nominal results
-without waiting for stress. Reduced reports are written in publication_reduced
-(or publication_reduced_main); they do not overwrite full-grid summaries.
-Existing policy files are trusted under the verified original contract.
-
-## Original full matrix and scientific specification
-
-- 78 training and 26 test weeks; features, response function, fixed roster, costs and regularization unchanged.
-- AT: lambda = 0.05, 0.1, 0.5, 1, 5. One LAD fit per lambda across all scenarios and rules.
-- DA-0 and DA-1: lambda = 0.05, 0.1, 0.5, 1; mu = 0, 0.125, 0.5, 2. Initialize both with the AT coefficients at the same lambda; each rule is used in both MM and evaluation.
-- T0: primary only; T1: deterministic SHA-derived linear assignment score; T2: maximum predicted block load; T3: sum of squared predicted block loads. Each secondary solve starts from the certified primary optimum, preserves its cost to numerical tolerance, and falls back to it if no feasible improvement is found. Secondary ranking uses planning durations only (actual durations only for the explicitly infeasible-in-practice Hindsight reference). Cache primary solutions separately from secondary solutions, and do not solve secondaries on invariant assignments.
-- DA-1 excludes unique-assignment components from planned overtime and underestimation, retains the original week denominator and accuracy loss across all cases, and skips their planner calls. MM certificates account for the selected primary-cost gap. The unpenalized bound decrease diagnostic subtracts regularization and accuracy penalty changes.
-- 10 scenarios, 40 configurations per planner per scenario, 1,600 nominal evaluations and 1,280 DA fits (plus 5 shared AT fits). Existing frozen-response stress settings are retained for the learned policies, Booked and Hindsight; 2,964 additional stress evaluations. These are evaluations of existing policies, not new fits.
-- Retrospective evidence: earlier test outcomes have been inspected. Report the grid transparently rather than selecting the best test configuration.
-
-## Outputs
-
-- policies/ — coefficients, per-iteration MM checkpoints and training diagnostics.
-- plans_primary/ and plans_secondary/ — content-addressed scheduling results including bounds and assignments; secondary keys include rule and time budget.
-- evaluation/nominal/ and evaluation/stress/ — compressed case, block and component CSVs per configuration, plus a completion marker. Case files include eligible and selected blocks, original and Booked blocks, raw/displayed/reviewed durations and behavioral regime; component files include original and refined regret bounds, absolute correction sums, primary and secondary solver information.
-- analysis.report — coverage-checked weekly, site and overall tables, paired differences relative to Booked and matched DA variants, disturbance-regret plots, and training trajectories. Use --main-only to report before stress completes; optional --bootstrap uses saved weekly observations.
-
-## Code
-
-- surgery/: data, instances, features, costs, learning, schedule and solver.
-- experiments/: prepare, config, run, cache and stress settings.
-- analysis/: report, comparisons and operational audit.
-- tests/: mathematical and workflow regression tests.
-
-The two-line surgery.weekly_data compatibility import is retained solely for older Week pickles. Keep data and generated artifacts outside Git.
+Existing complete policies and evaluation partitions are reused; the report
+checks coverage and component certification. The report is stored under
+`publication_reduced` (or `publication_reduced_main`), independently of old
+full-grid reports. The cleanup does not change the retained objective, model
+constraints, learning algorithm, feature construction, response or solver
+parameters. The regression tests cover the final mathematical and workflow
+paths, including historical contract and cache compatibility.

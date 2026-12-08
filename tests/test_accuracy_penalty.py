@@ -14,9 +14,9 @@ def test_displayed_accuracy_loss_exactly_matches_dc_difference():
     # The risk is on what is displayed, not the implemented/reviewed booking.
     rooms=sparse.csr_matrix(([1.,1.,1.,1.],
              ([0,0,1,1],[0,1,2,3])),shape=(2,4))
-    plain=DCObjective(b,X,np.zeros(len(b)),response,mode="VF",
+    plain=DCObjective(b,X,np.zeros(len(b)),response,
         actual=y,weeks=2,rooms=rooms,lam=.1,penalize=[0.,1.])
-    fortified=DCObjective(b,X,np.zeros(len(b)),response,mode="VF",
+    fortified=DCObjective(b,X,np.zeros(len(b)),response,
         actual=y,weeks=2,rooms=rooms,lam=.1,penalize=[0.,1.],
         accuracy_mu=3.)
     for w in [np.array([0.,0.]),np.array([80.,-50.]),
@@ -40,11 +40,11 @@ def test_quadratic_solver_includes_displayed_accuracy_if_licensed():
     X=np.array([[1.,1.],[1.,-1.]])
     response=ResponseDC(b,alpha=.8,h=30.)
     S=sparse.csr_matrix(([1.,1.],([0,1],[0,1])),shape=(2,2))
-    obj=DCObjective(b,X,np.zeros(2),response,mode="VF",
+    obj=DCObjective(b,X,np.zeros(2),response,
          actual=y,weeks=1,rooms=S,lam=.1,penalize=[0.,1.],
          accuracy_mu=3.)
     start=np.array([0.,0.])
-    result=pdca(obj,start,outer=4,radius=100.,backend="gurobi")
+    result=pdca(obj,start,outer=4,radius=100.)
     assert np.isfinite(result["objective"])
     assert result["objective"]<=obj.value(start)+1e-7
     assert all(row["inner_certified"] for row in result["iterations"])

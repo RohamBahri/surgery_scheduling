@@ -24,5 +24,5 @@ def test_evaluate_uncapped_AT_and_frozen_scenario(tmp_path,monkeypatch):
     np.testing.assert_allclose([r["reviewed"] for r in at],[118.,82.])
     assert [r["regime"] for r in at]==["decay","decay"]
     assert [r["displayed_correction"] for r in at]==[60.,-60.]
-    assert len(components)==len(blocks)==6
-    assert len(cases)==12
+    assert len(components)==len(blocks)==len(exp.METHODS)==5
+    assert len(cases)==2*len(exp.METHODS)

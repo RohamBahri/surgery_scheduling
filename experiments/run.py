@@ -170,18 +170,17 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cache, hind
     planned = realized = full_planned = full_realized = gap = 0.
     certified = 0
     for key,c,rows in ctx["train"]:
-        plan = plans.get(key)
-        z = plan["assignment"] if plan is not None else c.original
+        plan = plans[key]
+        z = plan["assignment"]
         p = evaluate(c,z,reviewed[rows])["overtime"]
         a = evaluate(c,z,c.actual)["overtime"]
         full_planned += p
         full_realized += a
-        if plan is not None:
-            active[rows] = True
-            planned += p
-            realized += a
-            gap += max(0.,plan["cost"]-plan["bound"])
-            certified += int(plan["complete"])
+        active[rows] = True
+        planned += p
+        realized += a
+        gap += max(0.,plan["cost"]-plan["bound"])
+        certified += int(plan["complete"])
     weeks = week_count(ctx["train"])
     active_oracle = sum(hindsight[key] for key,_,_ in active_items)
     under = float(np.maximum(error[active],0).sum())
@@ -440,6 +439,7 @@ def evaluate_all(ctx,X,args,stress=False):
 def execute(args, contract_name="experiment_contract_reduced.json"):
     if args.ties != ["T0"] or getattr(args, "da_methods", ["DA-0"]) != ["DA-0"]:
         raise ValueError("Only the final DA / T0 design is supported")
+    args.da_methods = ["DA-0"]
     configure_model()
     prepare_output(args, contract_name)
     with args.context.open("rb") as stream:

@@ -83,3 +83,21 @@ def test_dry_run_does_not_write(original, capsys):
     counts = json.loads(capsys.readouterr().out)
     assert counts["DA"]["missing"] == 40
     assert not (cli.out / reduced.CONTRACT).exists()
+
+
+
+def test_clean_start_and_reduced_contract_only_resume(tmp_path):
+    context = tmp_path / "context.pkl"
+    context.write_bytes(b"fresh context")
+    out = tmp_path / "new_run"
+    cli = SimpleNamespace(out=out, context=context, stage="all", cores=2,
+                          extra_retry_seconds=[])
+    args = reduced.reduced_args(cli)
+    assert reduced.inventory(args)["DA"]["missing"] == 40
+    assert not out.exists()
+    run.prepare_output(args, reduced.CONTRACT)
+    assert run.build_contract(reduced.reduced_args(cli)) == run.build_contract(args)
+    (out / reduced.CONTRACT).unlink()
+    (out / "policies").mkdir()
+    with pytest.raises(ValueError, match="no experiment contract"):
+        reduced.reduced_args(cli)
