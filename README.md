@@ -69,10 +69,9 @@ against the same artifact tree.
 
 ## Preserving the completed experiment
 
-The experiment-producing source is preserved at commit
-`64d759f3edefd49d76fd23ef53a366fd032c7b29` on
-`agent/reduced-paper-v3-20261130`. Earlier exploratory methods are available
-there and in Git history, not in the active workflow. No artifacts are deleted.
+The experiment-producing source is preserved in the history of `main` at
+[commit `64d759f`](https://github.com/RohamBahri/surgery_scheduling/tree/64d759f3edefd49d76fd23ef53a366fd032c7b29).
+Earlier exploratory methods remain in Git history, not in the active workflow. No artifacts are deleted.
 The original experiment contract, if present, is checked before reuse; the
 final study uses `experiment_contract_reduced.json`. Old policy IDs
 (`DA-0`, `T0`), the historical contract field for the unused secondary
