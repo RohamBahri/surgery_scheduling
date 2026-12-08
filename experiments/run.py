@@ -1,4 +1,4 @@
-"""Full factorial retrospective training and evaluation; no validation selection."""
+"""Training and evaluation for the final retrospective study."""
 from __future__ import annotations
 
 import argparse
@@ -18,11 +18,11 @@ from surgery.learning import lad_start, ResponseDC, accuracy_display, perfect_di
 from surgery.costs import C_OVER, C_UNDER, KAPPA
 from surgery.features import structural_features, standardize_features
 from surgery.schedule import CAPACITY, evaluate, loads
-from surgery.solver import TIE_RULES, invariant
+from surgery.solver import invariant
 
-METHODS = ("BOOKED", "ACCURACY_TRAINED", "DA-0", "DA-1", "PERFECT_ADVICE", "HINDSIGHT")
-METHOD_NAMES = dict(zip(METHODS, ("Booked", "Accuracy-trained", "DA-0", "DA-1", "Perfect advice", "Hindsight")))
-LEARNED = METHODS[1:4]
+# DA-0 is the frozen on-disk identifier for the paper's DA method.
+METHODS = ("BOOKED", "ACCURACY_TRAINED", "DA-0", "PERFECT_ADVICE", "HINDSIGHT")
+METHOD_NAMES = dict(zip(METHODS, ("Booked", "Accuracy-trained", "Decision-aware", "Perfect advice", "Hindsight")))
 DEFAULT_SCENARIOS = [(0.3, 15), (0.5, 20), (0.5, 30), (0.5, 60), (0.5, 90),
                      (0.8, 20), (0.8, 30), (0.8, 45), (0.8, 60), (0.8, 90)]
 save = plan_cache.save
@@ -44,11 +44,12 @@ def parse_args(argv=None):
     p.add_argument("--vf-outers", type=int, default=30)
     p.add_argument("--vf-pdca-steps", type=int, default=50)
     p.add_argument("--radius", type=float, default=100.)
-    p.add_argument("--at-lambdas", nargs="+", type=float, default=[.05,.1,.5,1.,5.])
-    p.add_argument("--da-lambdas", nargs="+", type=float, default=[.05,.1,.5,1.])
-    p.add_argument("--mus", nargs="+", type=float, default=[0.,.125,.5,2.])
-    p.add_argument("--ties", nargs="+", choices=TIE_RULES, default=list(TIE_RULES))
-    p.add_argument("--secondary-seconds", type=float, default=5.)
+    p.add_argument("--at-lambdas", nargs="+", type=float, default=[.1,1.,5.])
+    p.add_argument("--da-lambdas", nargs="+", type=float, default=[.1,1.])
+    p.add_argument("--mus", nargs="+", type=float, default=[.125,.5])
+    p.add_argument("--ties", nargs="+", choices=["T0"], default=["T0"])
+    # Historical contract field only. No secondary optimization is executed.
+    p.add_argument("--secondary-seconds", type=float, default=5., help=argparse.SUPPRESS)
     p.add_argument("--scenarios", nargs="+", help="Optional alpha:h pairs for development")
     a = p.parse_args(argv)
     a.scenarios = DEFAULT_SCENARIOS if a.scenarios is None else [tuple(map(float,s.split(":"))) for s in a.scenarios]
@@ -86,7 +87,7 @@ def prepare_output(args, contract_name="experiment_contract.json"):
 def policy_id(method, lam=None, mu=None):
     if method == "ACCURACY_TRAINED":
         return f"AT_l{lam:g}"
-    if method in ("DA-0","DA-1"):
+    if method == "DA-0":
         return f"{method}_l{lam:g}_m{mu:g}"
     return method
 
@@ -95,18 +96,19 @@ def configurations(args):
     yield "BOOKED", None, None
     for lam in args.at_lambdas:
         yield "ACCURACY_TRAINED", lam, None
-    for method in getattr(args, "da_methods", ("DA-0", "DA-1")):
-        for lam in args.da_lambdas:
-            for mu in args.mus:
-                yield method, lam, mu
+    for lam in args.da_lambdas:
+        for mu in args.mus:
+            yield "DA-0", lam, mu
     yield "PERFECT_ADVICE", None, None
     yield "HINDSIGHT", None, None
 
 
 def planner(args, tie="T0", seconds=None):
+    if tie != "T0":
+        raise ValueError("The final study uses the primary planner only")
     return plan_cache.PlannerCache(args.out,args.cores,
-        args.plan_seconds if seconds is None else seconds,tie,
-        args.secondary_seconds,getattr(args,"executor",None))
+        args.plan_seconds if seconds is None else seconds,
+        getattr(args,"executor",None))
 
 
 def feature_matrices(ctx):
@@ -151,13 +153,14 @@ def fit_policy(ctx, X, method, scenario, lam, mu, start, args, root, cache, hind
     data = ctx["fit"]
     b, actual = data["booked"], data["actual"]
     mapping = ResponseDC(b,*scenario)
-    active_items = [item for item in ctx["train"] if method=="DA-0" or not invariant(item[1])]
+    if method != "DA-0":
+        raise ValueError("Only decision-aware training is supported")
+    active_items = ctx["train"]
     def oracle(items,durations,k):
         return cache.solve(items,durations,f"{root.parent.name}/{root.name}_mm{k}")
     result = mm_vf(ctx["train"],b,X,mapping,actual,start=start,root=root,lam=lam,
                    accuracy_mu=mu,radius=args.radius,iterations=args.vf_outers,
-                   pdca_steps=args.vf_pdca_steps,solve_plans=oracle,
-                   exclude_invariant=(method=="DA-1"))
+                   pdca_steps=args.vf_pdca_steps,solve_plans=oracle)
     w = np.asarray(result["theta"],float)
     reviewed = mapping.reviewed(X @ w)
     displayed = mapping.display(X @ w)
@@ -227,8 +230,8 @@ def solve_with_retry(cache, items, durations, tag, args):
 
 
 def train_all(ctx,X,args):
-    # AT does not depend on surgeon response or the scheduler. A matched-lambda
-    # LAD initialization is shared by both DA variants and every tie rule.
+    # AT is independent of surgeon response and scheduling. Initialize DA
+    # with the LAD coefficients at the same lambda.
     at = {lam:fit_accuracy(ctx,X,lam,args,policy_root(args,None,"ACCURACY_TRAINED",lam))
           for lam in sorted(set(args.at_lambdas+args.da_lambdas))}
     base = planner(args)
@@ -240,7 +243,7 @@ def train_all(ctx,X,args):
         for tie in args.ties:
             cache = planner(args,tie)
             for method,lam,mu in configurations(args):
-                if method in ("DA-0","DA-1"):
+                if method == "DA-0":
                     root = policy_root(args,scenario,method,lam,mu,tie)
                     print(f"Training {scenario_id(*scenario)}/{tie}/{root.name}",flush=True)
                     fit_policy(ctx,X,method,scenario,lam,mu,at[lam],args,root,cache,hindsight)
@@ -367,7 +370,7 @@ def evaluation_rows(ctx, args, scenario, scores, displays, actual_response, cach
                     realized_idle=max(0., CAPACITY-real_load[k])))
             for i, pos in enumerate(rows):
                 lo = max(-scenario[1], 1.-b[pos])
-                bounded = m in ("DA-0", "DA-1", "PERFECT_ADVICE")
+                bounded = m in ("DA-0", "PERFECT_ADVICE")
                 cases.append(dict(**common, case_id=int(c.case_ids[i]),
                     surgeon=c.surgeon_ids[int(c.surgeon[i])],
                     procedure=procedures[pos] if procedures is not None else "",
@@ -434,7 +437,9 @@ def evaluate_all(ctx,X,args,stress=False):
                                                    components=len(rows[0]),blocks=len(rows[1]),cases=len(rows[2])))
 
 
-def execute(args, contract_name="experiment_contract.json"):
+def execute(args, contract_name="experiment_contract_reduced.json"):
+    if args.ties != ["T0"] or getattr(args, "da_methods", ["DA-0"]) != ["DA-0"]:
+        raise ValueError("Only the final DA / T0 design is supported")
     configure_model()
     prepare_output(args, contract_name)
     with args.context.open("rb") as stream:
@@ -455,7 +460,9 @@ def execute(args, contract_name="experiment_contract.json"):
 
 
 def main(argv=None):
-    execute(parse_args(argv))
+    # Preserve the command name without permitting an accidental full-grid run.
+    from experiments.reduced import main as reduced_main
+    reduced_main(argv)
 
 
 if __name__ == "__main__":

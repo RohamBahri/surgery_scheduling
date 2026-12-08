@@ -10,9 +10,9 @@ def test_default_scenarios_and_immutable_contract(tmp_path):
     args=exp.parse_args(["--context",str(context),"--out",str(tmp_path/"run")])
     assert len(args.scenarios)==10
     assert (.3,15.) in args.scenarios and (.8,90.) in args.scenarios
-    assert len(exp.METHODS)==6
-    assert len(list(exp.configurations(args)))==40
-    assert len(args.ties)==4
+    assert len(exp.METHODS)==5
+    assert len(list(exp.configurations(args)))==10
+    assert args.ties==["T0"]
     assert not hasattr(args,"accuracy_budget")
     exp.prepare_output(args)
     exp.prepare_output(args)

@@ -14,6 +14,11 @@ def original(tmp_path):
     out = tmp_path / "paper_v3"
     args = run.parse_args([])
     args.context, args.out = context, out
+    # Reconstruct the frozen historical contract, not a runnable old experiment.
+    args.at_lambdas = [.05,.1,.5,1.,5.]
+    args.da_lambdas = [.05,.1,.5,1.]
+    args.mus = [0.,.125,.5,2.]
+    args.ties = ["T0","T1","T2","T3"]
     args.plan_seconds = 123.
     args.retry_seconds = 456.
     run.prepare_output(args)
@@ -31,7 +36,6 @@ def test_selected_grid_reuses_original_ids_and_contract(original):
     assert len(args.scenarios) == 10
     assert args.ties == ["T0"]
     assert args.da_methods == ["DA-0"]
-    assert len(list(run.configurations(old))) == 40
     assert len(list(run.configurations(args))) == 10
     root = run.policy_root(old, (.5, 30.), "DA-0", .1, .125, "T0")
     root.mkdir(parents=True)
@@ -39,7 +43,7 @@ def test_selected_grid_reuses_original_ids_and_contract(original):
     partial = run.policy_root(old, (.5, 30.), "DA-0", .1, .5, "T0")
     partial.mkdir(parents=True)
     (partial / "vf_direct_progress.json").write_text("{}")
-    excluded = run.policy_root(old, (.5, 30.), "DA-1", .1, .125, "T0")
+    excluded = old.out / "policies/a0.5_h30/T0/DA-1_l0.1_m0.125"
     excluded.mkdir(parents=True)
     (excluded / "policy.json").write_text("{}")
     counts = reduced.inventory(args)

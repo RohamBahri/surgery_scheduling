@@ -205,14 +205,14 @@ def main_figures(summary, figures):
         save_figure(fig,figures,f"disturbance_regret_{scenario}_{tie}")
 
 
-def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=False, reduced=False):
+def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=False):
     from experiments.reduced import CONTRACT
-    contract = json.loads((run/(CONTRACT if reduced else "experiment_contract.json")).read_text())
-    if reduced and contract.get("da_methods") != ["DA-0"]:
-        raise ValueError("Expected the approved reduced DA-0 experiment")
-    report_root = output if reduced else run
+    contract = json.loads((run/CONTRACT).read_text())
+    if contract.get("da_methods") != ["DA-0"] or contract.get("ties") != ["T0"]:
+        raise ValueError("Expected the final DA / T0 experiment")
+    report_root = output
     if contract.get("schema")!="paper_v3":
-        raise ValueError("Expected a paper_v3 factorial run")
+        raise ValueError("Expected a paper_v3 run")
     args = SimpleNamespace(**contract,out=run)
     args.scenarios = [tuple(s) for s in args.scenarios]
     tables,figures = output/"tables",output/"figures"
@@ -270,7 +270,7 @@ def report(run: Path, context: Path, output: Path, bootstrap=False, main_only=Fa
     trajectory=[]
     paths = [policy_root(args, scenario, method, lam, mu, tie)/"training.json"
              for scenario in args.scenarios for tie in args.ties
-             for method, lam, mu in configurations(args) if method in ("DA-0", "DA-1")]
+             for method, lam, mu in configurations(args) if method == "DA-0"]
     for path in sorted(paths):
         if not path.is_file():
             raise ValueError(f"Missing training history: {path}")
@@ -291,11 +291,11 @@ def main():
     parser.add_argument("--out",type=Path)
     parser.add_argument("--bootstrap",action="store_true")
     parser.add_argument("--main-only",action="store_true")
-    parser.add_argument("--reduced",action="store_true",help="Report only the reduced contract")
+    parser.add_argument("--reduced",action="store_true",help=argparse.SUPPRESS)  # Old CLI compatibility.
     args=parser.parse_args()
-    default = ("publication_reduced" if args.reduced else "publication") + ("_main" if args.main_only else "")
+    default = "publication_reduced" + ("_main" if args.main_only else "")
     report(args.run,args.context,args.out or args.run/default,
-           args.bootstrap,args.main_only,args.reduced)
+           args.bootstrap,args.main_only)
 
 
 if __name__=="__main__":

@@ -2,9 +2,6 @@
 import numpy as np
 import pandas as pd
 
-from experiments.run import METHODS
-
-
 def paired_analysis(weekly, output, bootstrap=False):
     if "policy" not in weekly:
         weekly=weekly.assign(policy=weekly.method,tie="T0")
@@ -16,11 +13,6 @@ def paired_analysis(weekly, output, bootstrap=False):
         for policy in pivot.columns:
             if policy!="BOOKED":
                 differences[(scenario,tie,policy+" minus BOOKED")]=pivot[policy]-pivot["BOOKED"]
-        for policy in pivot.columns:
-            if policy.startswith("DA-1"):
-                baseline=policy.replace("DA-1","DA-0",1)
-                if baseline in pivot:
-                    differences[(scenario,tie,policy+" minus "+baseline)]=pivot[policy]-pivot[baseline]
     data = pd.DataFrame(differences)
     data.columns = pd.MultiIndex.from_tuples(data.columns, names=["scenario","tie","contrast"])
     data.index.name = "week"

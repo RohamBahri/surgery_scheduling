@@ -40,7 +40,7 @@ def test_booking_error_thresholds():
 def test_paired_weekly_summaries(tmp_path):
     rows=[]
     for week in ("2013-01-07","2013-01-14","2013-01-21"):
-        for method,overtime in zip(METHODS,(10.,9.,8.,7.,6.,5.)):
+        for method,overtime in zip(METHODS,(10.,9.,8.,6.,5.)):
             row={key:0. for key in ADDITIVE}
             row.update(scenario="a0.5_h30",alpha=.5,h=30,stress="nominal",
                 actual_alpha=.5,actual_h=30,component=week,method=method,
@@ -49,10 +49,10 @@ def test_paired_weekly_summaries(tmp_path):
     components=pd.DataFrame(rows)
     check_coverage(components)
     weekly,summary=summarize(components)
-    assert summary.loc[summary.method=="DA-1","gap_closed_fraction"].iloc[0]==pytest.approx(.6)
+    assert summary.loc[summary.method=="DA-0","gap_closed_fraction"].iloc[0]==pytest.approx(.4)
     paired_analysis(weekly,tmp_path,bootstrap=True)
     intervals=pd.read_csv(tmp_path/"conditional_bootstrap.csv")
-    result=intervals[(intervals.contrast=="DA-1 minus BOOKED")&(intervals.block_length==1)]
-    assert result.low.iloc[0]==result.high.iloc[0]==-3.
+    result=intervals[(intervals.contrast=="DA-0 minus BOOKED")&(intervals.block_length==1)]
+    assert result.low.iloc[0]==result.high.iloc[0]==-2.
     with pytest.raises(ValueError,match="coverage"):
         check_coverage(components.iloc[:-1])

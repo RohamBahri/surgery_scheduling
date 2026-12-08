@@ -51,30 +51,21 @@ def _plan_job(job):
                     empty_roster_rooms=int(np.sum(room_loads==0.)))
 
 
-def _tie_job(job):
-    key, c, d, primary, rule, seconds = job
-    from surgery.solver import break_tie
-    return key, break_tie(c, d, primary, rule, seconds)
-
-
 class PlannerCache:
     """One source-of-truth weekly planner, with feasible timeout handling."""
 
-    def __init__(self,root,cores,seconds, tie="T0", secondary_seconds=5., executor=None):
+    def __init__(self,root,cores,seconds, executor=None):
         self.root=Path(root)/"plans_primary"
         self.cores=max(1,int(cores))
         self.seconds=float(seconds)
-        self.tie, self.secondary_seconds, self.executor = tie, secondary_seconds, executor
+        self.tie, self.executor = "T0", executor
 
     def solve(self,items,durations,tag):
-        primary = self._solve(items, durations, tag, None)
-        if self.tie == "T0":
-            return primary
-        return self._solve(items, durations, tag+"_"+self.tie, primary)
+        return self._solve(items, durations, tag)
 
-    def _solve(self, items, durations, tag, primary):
-        dest=self.root if primary is None else self.root.parent/"plans_secondary"
-        worker = _plan_job if primary is None else _tie_job
+    def _solve(self, items, durations, tag):
+        dest=self.root
+        worker = _plan_job
         print(f"Planning {tag}", flush=True)
         dest.mkdir(parents=True,exist_ok=True)
         results={};pending=[]
@@ -84,12 +75,6 @@ class PlannerCache:
                 c.surgeon.tolist(), c.original.tolist(), c.allowed, c.required_days,
                 self.seconds, "paper_v2_primary", C_OVER, C_UNDER,
                 schedule.TURNOVER, schedule.RELAX_REQUIRED_DAYS))
-            if primary is not None:
-                base = primary[key]
-                if not base["complete"] or invariant(c):
-                    results[key] = dict(base, secondary_status="INVARIANT" if base["complete"] else "PRIMARY_UNRESOLVED")
-                    continue
-                structure += repr((self.tie, self.secondary_seconds, base["assignment"], base["cost"], base["bound"]))
             signature = sha(structure.encode() + np.ascontiguousarray(d, dtype="<f8").tobytes())
             path = dest / (signature + ".json")
 
@@ -98,8 +83,8 @@ class PlannerCache:
                 if entry.get("signature")==signature:
                     results[key]=entry["result"]
                     continue
-            job = (key,c,d,self.seconds) if primary is None else (key,c,d,primary[key],self.tie,self.secondary_seconds)
-            if primary is None and invariant(c):
+            job = (key,c,d,self.seconds)
+            if invariant(c):
                 # No optimization or process dispatch, and no need to write
                 # a new file for a uniquely determined assignment.
                 _, results[key] = _plan_job(job)
