@@ -102,14 +102,18 @@ def test_one_scenario_complete_training_and_reporting(tmp_path,monkeypatch):
            "--archive", str(archive), "--cores", "1"]
     opt, grid_args = grid.options(cli)
     frames, pending = grid.partitions(opt, grid_args, ctx)
-    assert len(frames) == 5 and len(pending) == 17
+    assert len(frames) == 5 and len(pending) == 7
     grid.main(cli)
     table = pd.read_csv(grid_args.out/"tables"/"all_configurations.csv")
-    assert len(table) == 22
+    assert len(table) == 12
+    for _, rows in table.groupby("scenario"):
+        assert set(rows.policy) == {"BOOKED", "AT_l0.1", "DA_l1_m0.125",
+                                    "PERFECT_ADVICE", "HINDSIGHT", "AT_XGB"}
     assert "AT_EXTRA" not in set(table.policy)
     assert table.loc[table.policy == "AT_XGB", "displayed_mae_per_case"].nunique() == 1
     contract = grid_args.out/"grid.json"
     legacy = json.loads(contract.read_text())
+    legacy.update(at_lambdas=[.1, 1., 5.], da_lambdas=[.1, 1.], mus=[.125, .5])
     legacy["predictors"].append("AT_EXTRA")
     contract.write_text(json.dumps(legacy))
     monkeypatch.setattr(grid, "compute", lambda *a: pytest.fail("recomputed"))

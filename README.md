@@ -92,9 +92,14 @@ Use only the original nominal study for archive mode. Its case identities,
 durations and certified component results are checked, but its training
 settings cannot be verified from the result files alone.
 
-A complete run has 264 evaluations (24 scenarios times 11 policies).
+Every extended scenario uses linear AT at lambda 0.1 and DA at lambda 1
+and mu 0.125. DA still starts from LAD at lambda 1. This initialization
+is shared and is not evaluated as an additional AT policy. Wider prior
+runs remain reusable. Only the fixed settings enter the grid reports.
+
+A complete run has 144 evaluations (24 scenarios times 6 policies).
 The original grid overlaps at eight scenarios, so a complete original
-source supplies 80 evaluations. Out-of-grid results are untouched.
+source supplies 40 evaluations, leaving 104. Out-of-grid results are untouched.
 Repeat the run command after interruption. Completed policy evaluations
 are skipped, unfinished evaluations reuse local fits and planner caches.
 Add `--extra-retry-seconds 1800 3600` for unresolved evaluation solves.

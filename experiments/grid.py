@@ -18,6 +18,16 @@ from surgery.learning import accuracy_display
 GRID = list(product((.3, .5, .8, 1.), (15, 30, 45, 60, 75, 90)))
 
 
+def compatible(previous, spec):
+    """Accept wider policy grids while preserving all other contract checks."""
+    previous = previous.copy()
+    for key in ("at_lambdas", "da_lambdas", "mus"):
+        if not set(spec[key]).issubset(previous.get(key, [])):
+            return False
+        previous[key] = spec[key]
+    return previous == spec
+
+
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", type=Path, default=run.DEFAULT_CONTEXT)
@@ -33,6 +43,7 @@ def options(argv=None):
     retry = ["--extra-retry-seconds", *opt.extra_retry_seconds] if opt.extra_retry_seconds else []
     args = run.parse_args(["--cores", str(opt.cores), *retry])
     args.context, args.out, args.scenarios = opt.context, opt.out, GRID
+    args.at_lambdas, args.da_lambdas, args.mus = [0.1], [1.0], [0.125]
     source = opt.archive or opt.reuse
     path = args.out/"grid.json"
     spec = run.build_contract(args)
@@ -41,7 +52,7 @@ def options(argv=None):
             parser.error("Expected a separate source directory containing evaluation/")
         if opt.reuse:
             old = json.loads((source/"experiment_contract.json").read_text())
-            if dict(old, scenarios=spec["scenarios"]) != spec:
+            if not compatible(dict(old, scenarios=spec["scenarios"]), spec):
                 parser.error("Source context or experiment settings differ")
     spec.update(source=str(source.resolve()) if source else None,
                 archive=bool(opt.archive), predictors=[predict.MODEL], version=1)
@@ -50,7 +61,7 @@ def options(argv=None):
         # Older grids also evaluated Extra Trees. Keep those files outside the report.
         if previous.get("predictors") == ["AT_XGB", "AT_EXTRA"]:
             previous["predictors"] = [predict.MODEL]
-        if previous != spec:
+        if not compatible(previous, spec):
             parser.error("Grid context or source changed. Reuse the original options.")
     elif args.out.exists() and any(args.out.iterdir()):
         parser.error("Expected an empty grid directory")
