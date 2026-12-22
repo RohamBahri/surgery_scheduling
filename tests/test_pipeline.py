@@ -94,3 +94,27 @@ def test_one_scenario_complete_training_and_reporting(tmp_path,monkeypatch):
                                   pd.read_csv(archive_output/"tables"/"table1.csv"))
     with pytest.raises(ValueError,match="outside"):
         paper.report(archive,archive/"paper",cohort,archive=True)
+
+    # Reuse the five archived results, fill only missing policies, then resume.
+    from experiments import grid
+    monkeypatch.setattr(grid, "GRID", [(0.5, 30), (1., 15)])
+    cli = ["--context", str(checkpoint), "--out", str(tmp_path/"grid"),
+           "--archive", str(archive), "--cores", "1"]
+    opt, grid_args = grid.options(cli)
+    frames, pending = grid.partitions(opt, grid_args, ctx)
+    assert len(frames) == 5 and len(pending) == 19
+    grid.main(cli)
+    table = pd.read_csv(grid_args.out/"tables"/"all_configurations.csv")
+    assert len(table) == 24
+    for model in grid.predict.FAMILIES:
+        assert table.loc[table.policy == model, "displayed_mae_per_case"].nunique() == 1
+    monkeypatch.setattr(grid, "compute", lambda *a: pytest.fail("recomputed"))
+    grid.main(cli)
+    (grid_args.out/"evaluation"/"a1_h15"/"AT_XGB"/"cases.csv.gz").unlink()
+    assert grid.partitions(opt, grid_args, ctx)[1] == [((1., 15), "AT_XGB", None, None)]
+
+
+def test_grid():
+    from experiments.grid import GRID
+    assert len(set(GRID)) == len(GRID) == 24
+    assert experiment.parse_args(["--scenarios", "1:90"]).scenarios == [(1., 90.)]

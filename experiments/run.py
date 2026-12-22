@@ -49,7 +49,7 @@ def parse_args(argv=None):
     p.add_argument("--scenarios", nargs="+", help="Optional alpha:h pairs for development")
     a = p.parse_args(argv)
     a.scenarios = DEFAULT_SCENARIOS if a.scenarios is None else [tuple(map(float,s.split(":"))) for s in a.scenarios]
-    if (any(len(s)!=2 or not 0<s[0]<1 or not np.isfinite(s[1]) or s[1]<=0 for s in a.scenarios)
+    if (any(len(s)!=2 or not 0<s[0]<=1 or not np.isfinite(s[1]) or s[1]<=0 for s in a.scenarios)
             or len(set(a.scenarios))!=len(a.scenarios)
             or any(not np.isfinite(v) or v<0 for v in a.at_lambdas+a.da_lambdas+a.mus)
             or any(len(set(v))!=len(v) for v in (a.at_lambdas,a.da_lambdas,a.mus))
@@ -342,15 +342,20 @@ def evaluate_all(ctx,X,args):
             if result_complete(root):
                 continue
             raw,shown = frozen_display(ctx,X,args,scenario,method,lam,mu)
-            (root/"complete.json").unlink(missing_ok=True)
-            meta = dict(policy=policy_id(method,lam,mu),lam=lam,mu=mu)
-            rows = evaluation_rows(ctx,args,scenario,{method:raw},{method:shown},
-                                   cache,reference_plans=references,metadata=meta)
-            root.mkdir(parents=True,exist_ok=True)
-            for file,records in zip(RESULT_FILES,rows):
-                pd.DataFrame(records).to_csv(root/file,index=False)
-            save(root/"complete.json",dict(**meta,scenario=scenario_id(*scenario),
-                 components=len(rows[0]),blocks=len(rows[1]),cases=len(rows[2])))
+            write_result(ctx, args, scenario, method, lam, mu, raw, shown, cache, references)
+
+
+def write_result(ctx, args, scenario, method, lam, mu, raw, shown, cache, references=None):
+    root = result_root(args, scenario, method, lam, mu)
+    (root/"complete.json").unlink(missing_ok=True)
+    meta = dict(policy=policy_id(method,lam,mu),lam=lam,mu=mu)
+    rows = evaluation_rows(ctx,args,scenario,{method:raw},{method:shown},
+                           cache,reference_plans=references,metadata=meta)
+    root.mkdir(parents=True,exist_ok=True)
+    for file,records in zip(RESULT_FILES,rows):
+        pd.DataFrame(records).to_csv(root/file,index=False)
+    save(root/"complete.json",dict(**meta,scenario=scenario_id(*scenario),
+         components=len(rows[0]),blocks=len(rows[1]),cases=len(rows[2])))
 
 
 def inventory(args):

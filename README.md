@@ -67,3 +67,56 @@ cost identities and never writes into the input directory. The original
 experiment-producing source is available at
 [commit 64d759f](https://github.com/RohamBahri/surgery_scheduling/tree/64d759f3edefd49d76fd23ef53a366fd032c7b29).
 No old context pickle or scheduling cache is needed to report frozen results.
+
+## Extended experiment with nonlinear accuracy benchmarks
+
+Use the installation and context preparation above. Keep the original context
+when resuming a current run. The separate grid command preserves the original
+paper workflow. It crosses alpha in {0.3, 0.5, 0.8, 1} with h in
+{15, 30, 45, 60, 75, 90}. At alpha=1 the adopted magnitude saturates at h
+under the existing response rule. It does not decay beyond h.
+
+For the original completed archive, point to the directory containing
+`evaluation/nominal`. Use the same source options on every invocation.
+
+```bash
+python -m experiments.grid --archive /path/to/extracted/archive --dry-run
+python -m experiments.grid --archive /path/to/extracted/archive --cores 15
+python -m experiments.grid --archive /path/to/extracted/archive --report-only
+```
+
+For current-format results replace the archive option and path with
+`--reuse artifacts/experiment`. Omit both for a fresh grid. Both sources
+are read-only. Keep them available. Use a separate `--out` for each study.
+Use only the original nominal study for archive mode. Its case identities,
+durations and certified component results are checked, but its training
+settings cannot be verified from the result files alone.
+
+A complete run has 288 evaluations (24 scenarios times 12 policies).
+The original grid overlaps at eight scenarios, so a complete original
+source supplies 80 evaluations. Out-of-grid results are untouched.
+Repeat the run command after interruption. Completed policy evaluations
+are skipped, unfinished evaluations reuse local fits and planner caches.
+Add `--extra-retry-seconds 1800 3600` for unresolved evaluation solves.
+Use one writer per output directory.
+
+Both nonlinear models predict actual minus booked minutes on the same
+features as linear AT. The final fifth of training weeks selects settings
+by displayed MAE after the one-minute floor. Historical features and scaling
+are rebuilt from the earlier weeks. XGBoost varies loss, depth and tree count.
+Extra Trees varies leaf size and feature sampling. Each family is refit on
+all training weeks and its frozen predictions are shared across scenarios.
+Neither model uses response or scheduling outcomes for selection.
+Report both families, including settings where they outperform DA.
+The test weeks are shared across scenarios and were used in prior analyses.
+
+Under `artifacts/grid/tables/` start with `accuracy_vs_da.csv`. Each row
+compares one accuracy policy with DA at lambda 1 and mu 0.125.
+Columns ending in `_minus_da` are positive when DA has lower error or cost.
+Displayed MAE measures prediction accuracy. MAE measures error after review.
+The remaining tables give all configurations, site and weekly breakdowns,
+weekly paired cost savings and source paths. Follow `sources.csv` to each
+partition's cases, blocks and components CSV files. The two
+`artifacts/grid/policies/AT_*/policy.json` tree outputs contain validation
+scores, selected settings and frozen corrections. Keep patient-level outputs
+and contexts private.
