@@ -44,9 +44,13 @@ def options(argv=None):
             if dict(old, scenarios=spec["scenarios"]) != spec:
                 parser.error("Source context or experiment settings differ")
     spec.update(source=str(source.resolve()) if source else None,
-                archive=bool(opt.archive), predictors=list(predict.FAMILIES), version=1)
+                archive=bool(opt.archive), predictors=[predict.MODEL], version=1)
     if path.exists():
-        if json.loads(path.read_text()) != spec:
+        previous = json.loads(path.read_text())
+        # Older grids also evaluated Extra Trees. Keep those files outside the report.
+        if previous.get("predictors") == ["AT_XGB", "AT_EXTRA"]:
+            previous["predictors"] = [predict.MODEL]
+        if previous != spec:
             parser.error("Grid context or source changed. Reuse the original options.")
     elif args.out.exists() and any(args.out.iterdir()):
         parser.error("Expected an empty grid directory")
@@ -57,13 +61,13 @@ def options(argv=None):
 
 def partitions(opt, args, ctx):
     frames, pending = [], []
-    configs = list(run.configurations(args)) + [(m, None, None) for m in predict.FAMILIES]
+    configs = list(run.configurations(args)) + [(predict.MODEL, None, None)]
     expected = pd.DataFrame({k: ctx["held"][k] for k in ("case_id","booked","actual")})
     expected = expected.set_index("case_id").sort_index()
     for s, (m, lam, mu) in product(GRID, configs):
         root = run.result_root(args, s, m, lam, mu)
         legacy = False
-        if not run.result_complete(root) and (opt.reuse or opt.archive) and m not in predict.FAMILIES:
+        if not run.result_complete(root) and (opt.reuse or opt.archive) and m != predict.MODEL:
             sid = run.scenario_id(*s)
             if opt.archive:
                 pid = root.name.replace("DA_l", "DA-0_l", 1)
@@ -89,11 +93,9 @@ def partitions(opt, args, ctx):
 
 def compute(ctx, args, pending):
     X, held = run.feature_matrices(ctx)
-    families = {m for _, m, _, _ in pending}
-    missing = [m for m in predict.FAMILIES if m in families
-               and not (args.out/"policies"/m/"policy.json").exists()]
-    if missing:
-        predict.train(ctx, X, held, args, missing)
+    policy = args.out/"policies"/predict.MODEL/"policy.json"
+    if not policy.exists() and any(m == predict.MODEL for _, m, _, _ in pending):
+        predict.train(ctx, X, held, args)
     cache = run.planner(args)
     hindsight = None
     references = {}
@@ -110,8 +112,8 @@ def compute(ctx, args, pending):
             at = run.policy_root(args, None, "ACCURACY_TRAINED", lam)
             start = run.fit_accuracy(ctx, X, lam, args, at)
             run.fit_policy(ctx, X, m, s, lam, mu, start, args, root, cache, hindsight)
-        if m in predict.FAMILIES:
-            raw = np.asarray(json.loads((args.out/"policies"/m/"policy.json").read_text())["raw"])
+        if m == predict.MODEL:
+            raw = np.asarray(json.loads(policy.read_text())["raw"])
             shown = accuracy_display(ctx["held"]["booked"], raw)
         else:
             raw, shown = run.frozen_display(ctx, held, args, s, m, lam, mu)
@@ -126,10 +128,10 @@ def report(frames, out):
     weekly, summary = summarize(data)
     _, sites = summarize(data, by_site=True)
     costs = weekly.pivot(index=["scenario","week"], columns="policy", values="cost")
-    comparisons = costs[["AT_l0.1", *predict.FAMILIES]].sub(costs["DA_l1_m0.125"], axis=0)
+    comparisons = costs[["AT_l0.1", predict.MODEL]].sub(costs["DA_l1_m0.125"], axis=0)
     metrics = ["displayed_mae_per_case", "mae_per_case", "cost_per_week", "overtime_per_week"]
     da = summary.loc[summary.policy == "DA_l1_m0.125", ["scenario", *metrics]]
-    accuracy = summary[summary.method.isin(["ACCURACY_TRAINED", *predict.FAMILIES])]
+    accuracy = summary[summary.method.isin(["ACCURACY_TRAINED", predict.MODEL])]
     paired = accuracy.merge(da, on="scenario", suffixes=("", "_da"), validate="many_to_one")
     for metric in metrics:
         paired[metric + "_minus_da"] = paired[metric] - paired[metric + "_da"]
