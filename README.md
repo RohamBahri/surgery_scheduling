@@ -125,3 +125,22 @@ partition's cases, blocks and components CSV files. The file
 `artifacts/grid/policies/AT_XGB/policy.json` contains validation
 scores, selected settings and frozen corrections. Keep patient-level outputs
 and contexts private.
+
+### Unknown surgeon behavior
+
+From the repository root, with the completed grid and its original context
+and archive or reuse directory available, run
+
+```bash
+python -m experiments.unknown --grid artifacts/grid --cores 15
+```
+
+The runner reads the source path from `grid.json`. For a nondefault context,
+supply `--context PATH`. It fits DA_FULL once under full acceptance and
+reuses the grid's frozen XGBoost scores, weekly references and planner cache.
+Repeat the command to resume. The 112 new evaluations cover the 24 scenarios
+and 20 surgeon-level draws. Known-behavior DA applies only to the scenarios.
+
+See `unknown/tables/` inside the grid for `weekly.csv`, `summary.csv` and
+`recommendations.csv`. Positive paired differences favor the first policy.
+Standard errors use 26 weekly averages, with settings paired within week.

@@ -126,3 +126,49 @@ def test_grid():
     from experiments.grid import GRID
     assert len(set(GRID)) == len(GRID) == 24
     assert experiment.parse_args(["--scenarios", "1:90"]).scenarios == [(1., 90.)]
+
+
+def test_unknown_behavior(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from experiments import grid, unknown
+    from surgery.learning import ResponseDC, response
+
+    booked = np.array([100., 100., 100.])
+    raw = np.array([-140., 150., 150.])
+    mapping = ResponseDC(booked, 1., np.inf)
+    p, n, *_ = mapping.parts(raw)
+    np.testing.assert_allclose(p - n, [-99., 150., 150.])
+    assert not mapping.negative.any()
+
+    weeks = [str(i) for i in range(26)]
+    ctx = dict(held=dict(booked=booked), evaluation_frame=pd.DataFrame(
+        {"surgeon": ["B", "A", "B"]}), eval=[(w, SimpleNamespace(monday=w, actual=int(w)), None)
+                                                for w in weeks])
+    baseline = pd.DataFrame([
+        (experiment.scenario_id(*s), w, policy, value)
+        for s in grid.GRID for w in weeks
+        for policy, value in [("BOOKED", 40), ("AT_XGB", s[1]), ("DA_l1_m0.125", 1)]
+    ], columns=["scenario", "week", "policy", "overtime"])
+    calls = {}
+
+    def solve(cache, items, d, tag, args):
+        calls[tag] = d
+        return {k: {"assignment": None} for k, _, _ in items}
+
+    monkeypatch.setattr(experiment, "solve_with_retry", solve)
+    monkeypatch.setattr(experiment, "evaluate", lambda c, z, actual: {"overtime": actual})
+    displays = {"DA_FULL": np.array([20., 30., 20.]), "AT_XGB": np.array([20., 30., 20.])}
+    inputs = ctx, None, None, tmp_path, displays, baseline
+    weekly = unknown.evaluate(*inputs)
+    assert len(calls) == 112
+    draw = np.random.default_rng(100).integers(0, 24, 2)
+    expected = [response(d, *grid.GRID[draw[i]]) for d, i in zip(displays["DA_FULL"], [1, 0, 1])]
+    for policy in displays:
+        np.testing.assert_allclose(calls[f"{policy}_draw_00_rho1"], booked + expected)
+    paired = unknown.summary(weekly).query("rho == 1 and setting == 'scenarios'").set_index("policy")
+    diff = paired.loc["DA_FULL_minus_AT_XGB"]
+    assert diff.mean_overtime_avoided == pytest.approx(52.5 - 12.5)
+    assert diff.se == pytest.approx(np.arange(26).std(ddof=1) / np.sqrt(26))
+    calls.clear()
+    pd.testing.assert_frame_equal(weekly, unknown.evaluate(*inputs))
+    assert not calls

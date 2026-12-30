@@ -44,7 +44,8 @@ class ResponseDC:
         self.hi = np.full_like(self.booked, h)
         self.knots = np.column_stack([self.lo, self.hi])
         self.positive = np.column_stack([np.full_like(self.lo, alpha), np.zeros_like(self.lo)])
-        self.negative = np.column_stack([np.zeros_like(self.lo), np.full_like(self.lo, alpha)])
+        upper = alpha if np.isfinite(h) else 0.
+        self.negative = np.column_stack([np.zeros_like(self.lo), np.full_like(self.lo, upper)])
         self.offset = alpha * self.lo
 
     def parts(self, raw):
