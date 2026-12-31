@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
-from experiments.config import DEFAULT_CONTEXT, DEFAULT_RUN
+from experiments.config import AT_ID, DA_ID, DEFAULT_CONTEXT, DEFAULT_RUN
 from experiments.run import METHODS, METHOD_NAMES, configurations, policy_id, scenario_id, result_root, parse_args
 from surgery.costs import C_OVER, C_UNDER, KAPPA
 
@@ -181,7 +181,7 @@ def read_partition(root, scenario, method, lam, mu, archive=False):
 
 
 def selected_policies(frame):
-    return frame[frame.policy.isin(["BOOKED","AT_l0.1","DA_l1_m0.125",
+    return frame[frame.policy.isin(["BOOKED",AT_ID,DA_ID,
                                     "HINDSIGHT","PERFECT_ADVICE"])].copy()
 
 
@@ -299,7 +299,7 @@ def report(run, output, cohort=None, archive=False):
     sites.to_csv(tables/"site_results.csv",index=False)
     pd.DataFrame(histories).to_csv(tables/"training_convergence.csv",index=False)
     # Development subsets need not contain the paper's representative settings.
-    if {"AT_l0.1","DA_l1_m0.125"}.issubset(set(summary.policy)):
+    if {AT_ID,DA_ID}.issubset(set(summary.policy)):
         paper_outputs(summary,weekly,tables,figures)
     if cohort is not None:
         cases=pd.read_csv(cohort)

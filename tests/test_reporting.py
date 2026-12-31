@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from analysis.paper import descriptive_statistics, booking_error_table, summarize, ADDITIVE, check_coverage, paired_weekly, paper_outputs
+from experiments.config import AT_ID, AT_LAMBDA, DA_ID, DA_LAMBDA, DA_MU
 from experiments.run import METHODS
 
 def test_descriptives_pool_training_and_evaluation(tmp_path):
@@ -38,13 +39,13 @@ def test_booking_error_thresholds():
 
 def test_paired_weekly_summaries(tmp_path):
     rows=[]
-    policies=("BOOKED","AT_l0.1","DA_l1_m0.125","PERFECT_ADVICE","HINDSIGHT")
+    policies=("BOOKED",AT_ID,DA_ID,"PERFECT_ADVICE","HINDSIGHT")
     for week in ("2013-01-07","2013-01-14","2013-01-21"):
         for method,policy,overtime in zip(METHODS,policies,(10.,9.,8.,6.,5.)):
             row={key:0. for key in ADDITIVE}
             row.update(scenario="a0.5_h30",alpha=.5,h=30,component=week,method=method,
-                policy=policy,lam=.1 if method=="ACCURACY_TRAINED" else 1. if method=="DA" else np.nan,
-                mu=.125 if method=="DA" else np.nan,group="TGH",
+                policy=policy,lam=AT_LAMBDA if method=="ACCURACY_TRAINED" else DA_LAMBDA if method=="DA" else np.nan,
+                mu=DA_MU if method=="DA" else np.nan,group="TGH",
                 complete=True,cases=2,week=week,overtime=overtime,idle=overtime,cost=2.5*overtime,mae=2.)
             rows.append(row)
     components=pd.DataFrame(rows)

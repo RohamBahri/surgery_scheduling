@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from experiments import run as experiment
+from experiments.config import AT_ID, AT_LAMBDA, DA_ID, DA_LAMBDA, DA_MU
 from experiments.prepare import make_context
 from surgery.instances import Week
 
@@ -49,7 +50,7 @@ def test_one_scenario_complete_training_and_reporting(tmp_path,monkeypatch):
         "--scenarios","0.5:30","--cores","1","--plan-seconds","10",
         "--retry-seconds","10","--vf-outers","1",
         "--vf-pdca-steps","2",
-        "--at-lambdas","0.1","--da-lambdas","1","--mus","0.125"])
+        "--at-lambdas", str(AT_LAMBDA), "--da-lambdas", str(DA_LAMBDA), "--mus", str(DA_MU)])
     experiment.execute(args)
     assert len(list(run.glob("evaluation/*/*/complete.json")))==5
     assert len(list(run.glob("policies/AT_*/policy.json")))==2
@@ -107,7 +108,7 @@ def test_one_scenario_complete_training_and_reporting(tmp_path,monkeypatch):
     table = pd.read_csv(grid_args.out/"tables"/"all_configurations.csv")
     assert len(table) == 12
     for _, rows in table.groupby("scenario"):
-        assert set(rows.policy) == {"BOOKED", "AT_l0.1", "DA_l1_m0.125",
+        assert set(rows.policy) == {"BOOKED", AT_ID, DA_ID,
                                     "PERFECT_ADVICE", "HINDSIGHT", "AT_XGB"}
     assert "AT_EXTRA" not in set(table.policy)
     assert table.loc[table.policy == "AT_XGB", "displayed_mae_per_case"].nunique() == 1
@@ -147,7 +148,7 @@ def test_unknown_behavior(tmp_path, monkeypatch):
     baseline = pd.DataFrame([
         (experiment.scenario_id(*s), w, policy, value)
         for s in grid.GRID for w in weeks
-        for policy, value in [("BOOKED", 40), ("AT_XGB", s[1]), ("DA_l1_m0.125", 1)]
+        for policy, value in [("BOOKED", 40), ("AT_XGB", s[1]), (DA_ID, 1)]
     ], columns=["scenario", "week", "policy", "overtime"])
     calls = {}
 

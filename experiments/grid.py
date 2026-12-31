@@ -13,6 +13,7 @@ import pandas as pd
 
 from analysis.paper import check_coverage, read_partition, summarize
 from experiments import predict, run
+from experiments.config import AT_ID, AT_LAMBDA, DA_ID, DA_LAMBDA, DA_MU
 from surgery.learning import accuracy_display
 
 GRID = list(product((.3, .5, .8, 1.), (15, 30, 45, 60, 75, 90)))
@@ -43,7 +44,7 @@ def options(argv=None):
     retry = ["--extra-retry-seconds", *opt.extra_retry_seconds] if opt.extra_retry_seconds else []
     args = run.parse_args(["--cores", str(opt.cores), *retry])
     args.context, args.out, args.scenarios = opt.context, opt.out, GRID
-    args.at_lambdas, args.da_lambdas, args.mus = [0.1], [1.0], [0.125]
+    args.at_lambdas, args.da_lambdas, args.mus = [AT_LAMBDA], [DA_LAMBDA], [DA_MU]
     source = opt.archive or opt.reuse
     path = args.out/"grid.json"
     spec = run.build_contract(args)
@@ -139,9 +140,9 @@ def report(frames, out):
     weekly, summary = summarize(data)
     _, sites = summarize(data, by_site=True)
     costs = weekly.pivot(index=["scenario","week"], columns="policy", values="cost")
-    comparisons = costs[["AT_l0.1", predict.MODEL]].sub(costs["DA_l1_m0.125"], axis=0)
+    comparisons = costs[[AT_ID, predict.MODEL]].sub(costs[DA_ID], axis=0)
     metrics = ["displayed_mae_per_case", "mae_per_case", "cost_per_week", "overtime_per_week"]
-    da = summary.loc[summary.policy == "DA_l1_m0.125", ["scenario", *metrics]]
+    da = summary.loc[summary.policy == DA_ID, ["scenario", *metrics]]
     accuracy = summary[summary.method.isin(["ACCURACY_TRAINED", predict.MODEL])]
     paired = accuracy.merge(da, on="scenario", suffixes=("", "_da"), validate="many_to_one")
     for metric in metrics:

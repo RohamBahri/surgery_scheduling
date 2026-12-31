@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from experiments import grid, run
+from experiments.config import DA_ID, DA_LAMBDA, DA_MU
 from surgery.learning import accuracy_display, response
 
 
@@ -26,13 +27,13 @@ def recommendations(ctx, args, cache, out):
     if (root/"policy.json").exists():
         w = np.asarray(json.loads((root/"policy.json").read_text())["weights"])
     else:
-        at = run.policy_root(args, None, "ACCURACY_TRAINED", 1.)
-        start = run.fit_accuracy(ctx, X, 1., args, at)
+        at = run.policy_root(args, None, "ACCURACY_TRAINED", DA_LAMBDA)
+        start = run.fit_accuracy(ctx, X, DA_LAMBDA, args, at)
         plans = run.solve_with_retry(cache, ctx["train"], ctx["fit"]["actual"],
                                      "training_hindsight", args)
         hindsight = {k: run.evaluate(c, plans[k]["assignment"], c.actual)["overtime"]
                      for k, c, _ in ctx["train"]}
-        w = run.fit_policy(ctx, X, "DA", (1., np.inf), 1., .125, start, args,
+        w = run.fit_policy(ctx, X, "DA", (1., np.inf), DA_LAMBDA, DA_MU, start, args,
                            root, cache, hindsight)
     return {"DA_FULL": accuracy_display(booked, held @ w),
             "AT_XGB": accuracy_display(booked, raw)}
@@ -52,7 +53,7 @@ def evaluate(ctx, args, cache, out, displays, baseline):
     refs = baseline.pivot(index=["scenario", "week"], columns="policy", values="overtime")
     scenarios = [run.scenario_id(*s) for s in grid.GRID]
     refs = refs.reindex(pd.MultiIndex.from_product([scenarios, weeks]))
-    if len(weeks) != 26 or refs[["BOOKED", "AT_XGB", "DA_l1_m0.125"]].isna().any().any():
+    if len(weeks) != 26 or refs[["BOOKED", "AT_XGB", DA_ID]].isna().any().any():
         raise ValueError("Expected a complete 24-scenario, 26-week grid")
     booked_ot = refs.BOOKED.unstack()
     if not booked_ot.eq(booked_ot.iloc[0]).all().all():
@@ -77,7 +78,7 @@ def evaluate(ctx, args, cache, out, displays, baseline):
             review = partial(response, alpha=alpha, h=h, rho=rho)
 
             frames.append(pd.DataFrame({
-                "BOOKED": ref.BOOKED, "DA_KNOWN": ref["DA_l1_m0.125"],
+                "BOOKED": ref.BOOKED, "DA_KNOWN": ref[DA_ID],
                 "DA_FULL": overtime("DA_FULL", sid, rho, review),
                 "AT_XGB": ref.AT_XGB if rho == 1 else overtime("AT_XGB", sid, rho, review)
             }).assign(setting=sid, rho=rho))

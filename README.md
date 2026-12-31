@@ -41,9 +41,8 @@ case-to-room assignments without requiring every observed surgeon-day to
 remain occupied. Idle and overtime weights are 1 and 1.5. The chronological
 split, features, and behavioral scenarios are defined in the source.
 Response parameters are scenario assumptions, not estimates.
-The representative settings are AT lambda=0.1 and DA lambda=1, mu=0.125;
-the remaining configured settings support sensitivity analysis. Selection
-is retrospective rather than independently validated.
+The selected settings are AT lambda=1 and DA lambda=0.1, mu=0.5.
+The hyperparameters were chosen on the training weeks. Candidates were fitted on the first 80% of the weeks and compared on the last 20%.
 
 The default context is artifacts/context/context.pkl and the experiment is
 stored under artifacts/experiment. The runner supports resumption with the
@@ -76,30 +75,17 @@ paper workflow. It crosses alpha in {0.3, 0.5, 0.8, 1} with h in
 {15, 30, 45, 60, 75, 90}. At alpha=1 the adopted magnitude saturates at h
 under the existing response rule. It does not decay beyond h.
 
-For the original completed archive, point to the directory containing
-`evaluation/nominal`. Use the same source options on every invocation.
+Start a fresh grid for the selected penalties. Leave the earlier grid intact
+and omit both `--archive` and `--reuse`.
 
 ```bash
-python -m experiments.grid --archive /path/to/extracted/archive --dry-run
-python -m experiments.grid --archive /path/to/extracted/archive --cores 15
-python -m experiments.grid --archive /path/to/extracted/archive --report-only
+python -m experiments.grid --out artifacts/grid_v2 --cores 15
 ```
 
-For current-format results replace the archive option and path with
-`--reuse artifacts/experiment`. Omit both for a fresh grid. Both sources
-are read-only. Keep them available. Use a separate `--out` for each study.
-Use only the original nominal study for archive mode. Its case identities,
-durations and certified component results are checked, but its training
-settings cannot be verified from the result files alone.
-
-Every extended scenario uses linear AT at lambda 0.1 and DA at lambda 1
-and mu 0.125. DA still starts from LAD at lambda 1. This initialization
-is shared and is not evaluated as an additional AT policy. Wider prior
-runs remain reusable. Only the fixed settings enter the grid reports.
-
-A complete run has 144 evaluations (24 scenarios times 6 policies).
-The original grid overlaps at eight scenarios, so a complete original
-source supplies 40 evaluations, leaving 104. Out-of-grid results are untouched.
+Every scenario uses linear AT at lambda 1 and DA at lambda 0.1 and mu 0.5.
+DA starts from a shared linear fit at its own lambda 0.1. This fit is used
+only for initialization. A complete grid has 144 evaluations (24 scenarios
+times 6 policies).
 Repeat the run command after interruption. Completed policy evaluations
 are skipped, unfinished evaluations reuse local fits and planner caches.
 Add `--extra-retry-seconds 1800 3600` for unresolved evaluation solves.
@@ -115,24 +101,24 @@ XGBoost does not use response or scheduling outcomes for selection.
 Report all scenarios, including those where XGBoost outperforms DA.
 The test weeks are shared across scenarios and were used in prior analyses.
 
-Under `artifacts/grid/tables/` start with `accuracy_vs_da.csv`. Each row
-compares one accuracy policy with DA at lambda 1 and mu 0.125.
+Under `artifacts/grid_v2/tables/` start with `accuracy_vs_da.csv`. Each row
+compares one accuracy policy with DA at lambda 0.1 and mu 0.5.
 Columns ending in `_minus_da` are positive when DA has lower error or cost.
 Displayed MAE measures prediction accuracy. MAE measures error after review.
 The remaining tables give all configurations, site and weekly breakdowns,
 weekly paired cost savings and source paths. Follow `sources.csv` to each
 partition's cases, blocks and components CSV files. The file
-`artifacts/grid/policies/AT_XGB/policy.json` contains validation
+`artifacts/grid_v2/policies/AT_XGB/policy.json` contains validation
 scores, selected settings and frozen corrections. Keep patient-level outputs
 and contexts private.
 
 ### Unknown surgeon behavior
 
 From the repository root, with the completed grid and its original context
-and archive or reuse directory available, run
+available, run
 
 ```bash
-python -m experiments.unknown --grid artifacts/grid --cores 15
+python -m experiments.unknown --grid artifacts/grid_v2 --cores 15
 ```
 
 The runner reads the source path from `grid.json`. For a nondefault context,
